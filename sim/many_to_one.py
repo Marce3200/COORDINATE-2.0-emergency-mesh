@@ -118,6 +118,19 @@ class ManyToOne:
         self.mesh_times = [0, 0.0]
         self.gateway_times = [0, 0.0]
         self.max_uplink_queue = 0
+        # P6: finite gateway buffer (None keeps the unlimited buffer of P3).
+        self.buffer_capacity = getattr(cfg, 'GATEWAY_BUFFER_CAPACITY', None)
+        self.buffer_policy = getattr(cfg, 'BUFFER_POLICY', 'block')
+        self.buffer_entry: Dict[int, float] = {}
+        self.blocked = deque()
+        self.buffer_stats = {
+            'gateway_arrivals': 0, 'messages_blocked': 0, 'messages_dropped': 0,
+            'max_buffer_occupancy': 0, 'max_blocked_at_once': 0,
+        }
+        self.block_times = [0, 0.0]
+        self._occupancy_area = 0.0
+        self._full_time = 0.0
+        self._occupancy_since = 0.0
         # P5: contact windows (None keeps the continuous uplink of P3).
         self.windows = self._load_windows(getattr(cfg, 'CONTACT_WINDOWS', None))
         self.window_open = False
@@ -246,11 +259,81 @@ class ManyToOne:
         if self.net is not None:
             self.net['channel'].add_residence(getattr(item, '_channel_time', 0.0), getattr(item, '_created_at', now))
             self.net['channel'].complete(now)
-            self.net['uplink'].arrive(now)
+        #     self.net['uplink'].arrive(now)
+        # self.gateway_arrival[item.getIdx()] = now
+        # self.uplink_queue.append(item)
+        # self.max_uplink_queue = max(self.max_uplink_queue, len(self.uplink_queue))
+        # self._start_uplink(now)
         self.gateway_arrival[item.getIdx()] = now
+        self.buffer_stats['gateway_arrivals'] += 1
+        if self.buffer_capacity is not None and self.buffer_occupancy() >= self.buffer_capacity:
+            if self.buffer_policy == 'drop_newest':
+                self._drop(item, now)
+                return
+            # Block upstream: the last relay keeps the message until a slot frees.
+            self.blocked.append((item, now))
+            self.buffer_stats['messages_blocked'] += 1
+            self.buffer_stats['max_blocked_at_once'] = max(self.buffer_stats['max_blocked_at_once'], len(self.blocked))
+            return
+        self._admit(item, now)
+
+    # ------------------------------------------------------------------ P6: gateway buffer
+    def buffer_occupancy(self) -> int:
+        """Messages stored at the gateway: waiting for the uplink or being transmitted."""
+        return len(self.uplink_queue) + (1 if self.uplink_busy is not None else 0)
+
+    def _track_occupancy(self, now: float):
+        """Accumulate the time-weighted occupancy up to now (call before every change)."""
+        elapsed = now - self._occupancy_since
+        if elapsed > 0:
+            occupancy = self.buffer_occupancy()
+            self._occupancy_area += occupancy * elapsed
+            if self.buffer_capacity is not None and occupancy >= self.buffer_capacity:
+                self._full_time += elapsed
+        self._occupancy_since = now
+
+    def _admit(self, item, now: float):
+        self._track_occupancy(now)
+        if self.net is not None:
+            self.net['uplink'].arrive(now)
+        self.buffer_entry[item.getIdx()] = now
         self.uplink_queue.append(item)
         self.max_uplink_queue = max(self.max_uplink_queue, len(self.uplink_queue))
+        self.buffer_stats['max_buffer_occupancy'] = max(self.buffer_stats['max_buffer_occupancy'], self.buffer_occupancy())
         self._start_uplink(now)
+
+    def _admit_blocked(self, now: float):
+        """A slot freed: the oldest blocked message enters the buffer."""
+        while self.blocked and (self.buffer_capacity is None or self.buffer_occupancy() < self.buffer_capacity):
+            item, since = self.blocked.popleft()
+            self._add(self.block_times, now - since)
+            self._admit(item, now)
+
+    def _drop(self, item, now: float):
+        """Drop newest: the arriving message is discarded and never delivered."""
+        self.buffer_stats['messages_dropped'] += 1
+        self.gateway_arrival.pop(item.getIdx(), None)
+        self.clock.removeEvent(f'expire-{item.getIdx()}')
+        if item in self.space.movingItems:
+            self.space.movingItems.remove(item)
+        if self.cfg.LOG_DELIVERY:
+            item._log(now, 'drop')
+
+    def buffer_metrics(self, end_time: float) -> Dict[str, float]:
+        self._track_occupancy(end_time)
+        mean = lambda acc: acc[1] / acc[0] if acc[0] else None
+        arrivals = self.buffer_stats['gateway_arrivals']
+        return {
+            **self.buffer_stats,
+            'buffer_capacity': self.buffer_capacity,
+            'buffer_policy': self.buffer_policy,
+            'avg_buffer_occupancy': self._occupancy_area / end_time if end_time > 0 else 0.0,
+            'buffer_full_fraction': self._full_time / end_time if end_time > 0 else 0.0,
+            'drop_fraction': self.buffer_stats['messages_dropped'] / arrivals if arrivals else 0.0,
+            'block_fraction': self.buffer_stats['messages_blocked'] / arrivals if arrivals else 0.0,
+            'avg_block_time_s': mean(self.block_times),
+            'blocked_at_end': len(self.blocked),
+        }
 
     def _start_uplink(self, now: float):
         if self.uplink_busy is not None or not self.uplink_queue:
@@ -340,15 +423,18 @@ class ManyToOne:
         if self.uplink_busy is None or self.uplink_busy[0] != seq:
             return
         item = self.uplink_busy[1]
+        self._track_occupancy(now)
         self.uplink_busy = None
         if self.net is not None:
-            arrival = self.gateway_arrival[item.getIdx()]
+            # arrival = self.gateway_arrival[item.getIdx()]
+            arrival = self.buffer_entry[item.getIdx()]
             self.net['uplink'].depart(now)
             self.net['uplink'].add_residence(now - arrival, arrival)
             self.net['downlink'].arrive(now)
             item._uplink_done = now
         self.in_downlink[item.getIdx()] = item
         self.clock.scheduleEvent(f'm2o-down-{item.getIdx()}', [self.cfg.DOWNLINK_TIME], ['_'], [self.cfg.LINK_DISTR])
+        self._admit_blocked(now)
         self._start_uplink(now)
 
     def _finish_downlink(self, idx: int, now: float):
@@ -361,7 +447,8 @@ class ManyToOne:
         self.space.deliverItem(item)
         if self.cfg.LOG_DELIVERY:
             item._log(now, 'deliver')
-        arrival = self.gateway_arrival[idx]
+        # arrival = self.gateway_arrival[idx]
+        arrival = self.buffer_entry.pop(idx)
         self._add(self.gateway_times, now - arrival)
         return item
 
@@ -372,16 +459,27 @@ class ManyToOne:
 
     def expire_at_gateway(self, item):
         idx = item.getIdx()
-        if item in self.uplink_queue:
+        now = self.clock.getTime()
+        blocked = [entry for entry in self.blocked if entry[0] is item]
+        if blocked:
+            # P6: the message expired while held at the last relay.
+            self.blocked.remove(blocked[0])
+        elif item in self.uplink_queue:
+            self._track_occupancy(now)
             self.uplink_queue.remove(item)
+            self._admit_blocked(now)
         elif self.uplink_busy is not None and self.uplink_busy[1] is item:
+            self._track_occupancy(now)
             self.clock.removeEvent(f'm2o-up-{self.uplink_busy[0]}')
             self.uplink_busy = None
-            self._start_uplink(self.clock.getTime())
+            # self._start_uplink(self.clock.getTime())
+            self._admit_blocked(now)
+            self._start_uplink(now)
         elif idx in self.in_downlink:
             self.in_downlink.pop(idx)
             self.clock.removeEvent(f'm2o-down-{idx}')
         self.gateway_arrival.pop(idx, None)
+        self.buffer_entry.pop(idx, None)
 
     # ------------------------------------------------------------------ P4: shared channel
     def request_channel(self, bot, now: float):

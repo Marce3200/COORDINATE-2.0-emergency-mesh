@@ -139,6 +139,9 @@ def _build_cfg(config_path: str) -> Cfg:
     d.setdefault('CHANNEL_CONTENTION', False)
     # P5 (E1, contact windows): path to a contact plan CSV; requires LINK_TIMES.
     d.setdefault('CONTACT_WINDOWS', None)
+    # P6: finite gateway buffer (None = unlimited) and the policy when it is full.
+    d.setdefault('GATEWAY_BUFFER_CAPACITY', None)
+    d.setdefault('BUFFER_POLICY', 'block')
     # Validation against JMVA: seconds discarded before measuring station statistics.
     d.setdefault('STATS_WARMUP', 0.0)
     d.setdefault('MALICIOUS_FAKE_FAILURES', True)
@@ -609,6 +612,14 @@ def _run(config_path, collect_tasks):
         raise ValueError('CHANNEL_CONTENTION requires LINK_TIMES')
     if getattr(cfg, 'CONTACT_WINDOWS', None) and not bool(getattr(cfg, 'LINK_TIMES', False)):
         raise ValueError('CONTACT_WINDOWS requires LINK_TIMES')
+    capacity = getattr(cfg, 'GATEWAY_BUFFER_CAPACITY', None)
+    if capacity is not None:
+        if not bool(getattr(cfg, 'LINK_TIMES', False)):
+            raise ValueError('GATEWAY_BUFFER_CAPACITY requires LINK_TIMES')
+        if int(capacity) != capacity or capacity < 1:
+            raise ValueError('GATEWAY_BUFFER_CAPACITY must be a positive integer')
+    if getattr(cfg, 'BUFFER_POLICY', 'block') not in ('block', 'drop_newest'):
+        raise ValueError("BUFFER_POLICY must be 'block' or 'drop_newest'")
     arrival_targets = targets if targets is not None else [i for i in range(len(topo)) if i != cfg.SOURCE]
     transitions = _phase_transitions(cfg, vars(cfg).pop('PHASES', None))
     phased_arrivals = _PhasedArrivals(cfg, transitions, seed) if transitions else None
@@ -1457,6 +1468,9 @@ def _run(config_path, collect_tasks):
         metrics['m2o_failed_node_ids'] = m2o.failed_node_ids()
         if m2o.link_times:
             for key, value in m2o.link_metrics().items():
+                metrics[f'm2o_{key}'] = value
+            # P6: gateway buffer occupancy, blocking and drops.
+            for key, value in m2o.buffer_metrics(clock.getTime()).items():
                 metrics[f'm2o_{key}'] = value
         if m2o.contention:
             for key, value in m2o.channel_metrics(clock.getTime()).items():
