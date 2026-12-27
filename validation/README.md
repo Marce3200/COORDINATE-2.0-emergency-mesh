@@ -32,7 +32,7 @@ the analytical stage (1 and 4 satellites).
 python scripts/validate_jmva.py --reps 10 --days 1000 --warmup-days 100
 ```
 
-The script writes `results/validation_jmva_sim.csv` with, for each
+The script writes `output/validation_jmva_sim.csv` with, for each
 checkpoint, station and measure: the JMVA value, the simulated mean, the
 half-width of the 95 % confidence interval, the relative error and whether
 the JMVA value lies inside the interval.

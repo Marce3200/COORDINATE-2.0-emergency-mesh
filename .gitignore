@@ -67,3 +67,8 @@ slurm_logs/*.err
 *.tmp
 *.bak
 *.cache
+
+# Emergency-mesh extension: inputs and validation results kept in git
+# (the rules above ignore every CSV and every results/ or data/ folder).
+!scenarios/contact_windows/*.csv
+!validation/output/*.csv

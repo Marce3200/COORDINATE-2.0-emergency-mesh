@@ -127,7 +127,7 @@ def main():
     parser.add_argument('--warmup-days', type=float, default=100.0, help='days discarded at the start')
     parser.add_argument('--workers', type=int, default=max(1, (os.cpu_count() or 2) - 1))
     parser.add_argument('--tolerance', type=float, default=0.05, help='relative tolerance against JMVA')
-    parser.add_argument('--out', default=str(ROOT / 'validation' / 'results' / 'validation_jmva_sim.csv'))
+    parser.add_argument('--out', default=str(ROOT / 'validation' / 'output' / 'validation_jmva_sim.csv'))
     args = parser.parse_args()
 
     models = {1: read_jmva(Path(args.models) / 'baseline_N1.jmva'), 4: read_jmva(Path(args.models) / 'baseline_N4.jmva')}
