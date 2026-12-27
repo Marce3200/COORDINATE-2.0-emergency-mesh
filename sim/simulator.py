@@ -137,6 +137,8 @@ def _build_cfg(config_path: str) -> Cfg:
     d.setdefault('LINK_DISTR', 'deterministic')
     # P4 (E4, channel contention, minimal version): requires LINK_TIMES.
     d.setdefault('CHANNEL_CONTENTION', False)
+    # P5 (E1, contact windows): path to a contact plan CSV; requires LINK_TIMES.
+    d.setdefault('CONTACT_WINDOWS', None)
     # Validation against JMVA: seconds discarded before measuring station statistics.
     d.setdefault('STATS_WARMUP', 0.0)
     d.setdefault('MALICIOUS_FAKE_FAILURES', True)
@@ -605,6 +607,8 @@ def _run(config_path, collect_tasks):
                 raise ValueError(f'{name} must be finite and nonnegative')
     if bool(getattr(cfg, 'CHANNEL_CONTENTION', False)) and not bool(getattr(cfg, 'LINK_TIMES', False)):
         raise ValueError('CHANNEL_CONTENTION requires LINK_TIMES')
+    if getattr(cfg, 'CONTACT_WINDOWS', None) and not bool(getattr(cfg, 'LINK_TIMES', False)):
+        raise ValueError('CONTACT_WINDOWS requires LINK_TIMES')
     arrival_targets = targets if targets is not None else [i for i in range(len(topo)) if i != cfg.SOURCE]
     transitions = _phase_transitions(cfg, vars(cfg).pop('PHASES', None))
     phased_arrivals = _PhasedArrivals(cfg, transitions, seed) if transitions else None

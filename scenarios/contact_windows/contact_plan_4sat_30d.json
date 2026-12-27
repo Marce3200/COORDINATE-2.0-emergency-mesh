@@ -1,0 +1,24 @@
+{
+  "station": "Region Metropolitana",
+  "latitude_deg": -33.45,
+  "longitude_deg": -70.67,
+  "n_satellites": 4,
+  "n_planes": 2,
+  "sats_per_plane": 2,
+  "altitude_km": 550.0,
+  "min_elevation_deg": 10.0,
+  "duration_days": 30.0,
+  "step_s": 5.0,
+  "statistics": {
+    "n_windows": 375,
+    "duration_days": 30.0,
+    "passes_per_day": 12.5,
+    "mean_duration_s": 370.3466666666667,
+    "max_duration_s": 480.0,
+    "total_contact_per_day_s": 4629.333333333333,
+    "availability_fraction": 0.053580246913580244,
+    "mean_gap_s": 6517.673796791444,
+    "max_gap_s": 20045.0,
+    "p90_gap_s": 15533.5
+  }
+}

@@ -29,6 +29,15 @@
 #     the product-form queueing network (JMVA), 'deterministic' for the
 #     campaign, since LoRa airtime is fixed for a given packet size.
 #
+# Work package P5 (E1, contact windows) adds, with CONTACT_WINDOWS set to a
+# contact plan exported by leo-contact-windows (requires LINK_TIMES):
+#   * the uplink transmits only inside a window and never starts a message
+#     that would not finish before the window closes;
+#   * CE coordination travels over the satellite: a request raised outside a
+#     window waits for the next one, while ACK_TIMEOUT keeps running, so with
+#     long gaps CE falls back to the timeout (as FD does);
+#   * coordination messages do not consume uplink capacity.
+#
 # Work package P4 (E4, channel contention, minimal version) adds, with
 # CHANNEL_CONTENTION enabled (requires LINK_TIMES):
 #   * the whole mesh shares one channel, modelled as a single FCFS server:
@@ -109,6 +118,15 @@ class ManyToOne:
         self.mesh_times = [0, 0.0]
         self.gateway_times = [0, 0.0]
         self.max_uplink_queue = 0
+        # P5: contact windows (None keeps the continuous uplink of P3).
+        self.windows = self._load_windows(getattr(cfg, 'CONTACT_WINDOWS', None))
+        self.window_open = False
+        self.window_end = 0.0
+        self._next_window = 0
+        self.ce_waiting: List[int] = []
+        self.window_stats = {'windows_used': 0, 'ce_requests_deferred': 0, 'uplink_waits_for_window': 0}
+        if self.windows:
+            self._schedule_next_window()
         # P4: shared mesh channel (single server, FCFS).
         self.contention = bool(getattr(cfg, 'CHANNEL_CONTENTION', False))
         self.channel_holder = None
@@ -237,11 +255,86 @@ class ManyToOne:
     def _start_uplink(self, now: float):
         if self.uplink_busy is not None or not self.uplink_queue:
             return
+        # item = self.uplink_queue.popleft()
+        # seq = self._uplink_seq
+        # self._uplink_seq += 1
+        # self.uplink_busy = (seq, item)
+        # self.clock.scheduleEvent(f'm2o-up-{seq}', [self.cfg.UPLINK_SERVICE_TIME], ['_'], [self.cfg.LINK_DISTR])
+        if self.windows:
+            # P5: transmit only inside a window and only if the message fits.
+            service = self._sample(self.cfg.UPLINK_SERVICE_TIME, '_', self.cfg.LINK_DISTR)
+            if not self.window_open or now + service > self.window_end:
+                self.window_stats['uplink_waits_for_window'] += 1
+                return
         item = self.uplink_queue.popleft()
         seq = self._uplink_seq
         self._uplink_seq += 1
         self.uplink_busy = (seq, item)
-        self.clock.scheduleEvent(f'm2o-up-{seq}', [self.cfg.UPLINK_SERVICE_TIME], ['_'], [self.cfg.LINK_DISTR])
+        if self.windows:
+            self.clock.scheduleAt(f'm2o-up-{seq}', now + service)
+        else:
+            self.clock.scheduleEvent(f'm2o-up-{seq}', [self.cfg.UPLINK_SERVICE_TIME], ['_'], [self.cfg.LINK_DISTR])
+
+    # ------------------------------------------------------------------ P5: contact windows
+    def _load_windows(self, path):
+        if not path:
+            return []
+        import csv
+        import json
+        from pathlib import Path
+        path = Path(path)
+        if not path.is_absolute() and not path.exists():
+            path = Path(__file__).resolve().parents[1] / path
+        with open(path, newline='', encoding='utf-8') as fh:
+            raw = sorted((float(r['start_s']), float(r['end_s'])) for r in csv.DictReader(fh))
+        windows = []
+        for start, end in raw:  # merge overlapping passes of different satellites
+            if end <= start:
+                continue
+            if windows and start <= windows[-1][1]:
+                windows[-1] = (windows[-1][0], max(windows[-1][1], end))
+            else:
+                windows.append((start, end))
+        if not windows:
+            raise ValueError(f'CONTACT_WINDOWS has no valid windows: {path}')
+        horizon = windows[-1][1]
+        meta = path.with_suffix('.json')
+        if meta.exists():
+            horizon = max(horizon, float(json.loads(meta.read_text(encoding='utf-8'))['duration_days']) * 86400.0)
+        if float(self.cfg.SIM_TIME) > horizon:
+            raise ValueError(f'SIM_TIME ({self.cfg.SIM_TIME} s) exceeds the contact plan ({horizon:.0f} s)')
+        return windows
+
+    def _schedule_next_window(self):
+        if self._next_window < len(self.windows):
+            start, _ = self.windows[self._next_window]
+            self.clock.scheduleAt(f'm2o-wopen-{self._next_window}', start)
+
+    def _open_window(self, k: int, now: float):
+        start, end = self.windows[k]
+        self.window_open = True
+        self.window_end = end
+        self.window_stats['windows_used'] += 1
+        self.clock.scheduleAt(f'm2o-wclose-{k}', end)
+        self._next_window = k + 1
+        # CE requests raised while no satellite was visible leave now.
+        waiting, self.ce_waiting = self.ce_waiting, []
+        for rid in waiting:
+            if rid in self.pending:
+                self._send_ce_request(rid)
+        self._start_uplink(now)
+
+    def _close_window(self, k: int, now: float):
+        self.window_open = False
+        self._schedule_next_window()
+
+    def _send_ce_request(self, rid: int):
+        self.clock.scheduleEvent(
+            f'm2o-coord-{rid}',
+            [self.cfg.COMM_TIME, self.cfg.COMP_TIME, self.cfg.COMM_TIME],
+            [self.cfg.COMM_TRACE, self.cfg.COMP_TRACE, self.cfg.COMM_TRACE],
+            [self.cfg.COMM_DISTR, self.cfg.COMP_DISTR, self.cfg.COMM_DISTR],
+        )
 
     def _finish_uplink(self, seq: int, now: float):
         if self.uplink_busy is None or self.uplink_busy[0] != seq:
@@ -354,6 +447,7 @@ class ManyToOne:
             'avg_gateway_time_s': mean(self.gateway_times),
             'max_uplink_queue': self.max_uplink_queue,
             'uplink_queue_at_end': len(self.uplink_queue) + (1 if self.uplink_busy else 0),
+            **self.window_stats,
         }
 
     # ------------------------------------------------------------------ robots
@@ -395,12 +489,18 @@ class ManyToOne:
         rid = self._new_rescue(item, previous_room)
         arch = self.cfg.current_architecture
         if 'centralized-' in arch:
-            self.clock.scheduleEvent(
-                f'm2o-coord-{rid}',
-                [self.cfg.COMM_TIME, self.cfg.COMP_TIME, self.cfg.COMM_TIME],
-                [self.cfg.COMM_TRACE, self.cfg.COMP_TRACE, self.cfg.COMM_TRACE],
-                [self.cfg.COMM_DISTR, self.cfg.COMP_DISTR, self.cfg.COMM_DISTR],
-            )
+            # self.clock.scheduleEvent(
+            #     f'm2o-coord-{rid}',
+            #     [self.cfg.COMM_TIME, self.cfg.COMP_TIME, self.cfg.COMM_TIME],
+            #     [self.cfg.COMM_TRACE, self.cfg.COMP_TRACE, self.cfg.COMM_TRACE],
+            #     [self.cfg.COMM_DISTR, self.cfg.COMP_DISTR, self.cfg.COMM_DISTR],
+            # )
+            if self.windows and not self.window_open:
+                # P5: no satellite visible; the request waits for the next window.
+                self.ce_waiting.append(rid)
+                self.window_stats['ce_requests_deferred'] += 1
+            else:
+                self._send_ce_request(rid)
         elif arch == 'semi-decentralized':
             self.clock.scheduleEvent(
                 f'm2o-coord-{rid}',
@@ -439,6 +539,12 @@ class ManyToOne:
         kind, rid = event.split('-')[1], int(event.split('-')[2])
         if kind == 'up':
             self._finish_uplink(rid, now)
+            return None
+        if kind == 'wopen':
+            self._open_window(rid, now)
+            return None
+        if kind == 'wclose':
+            self._close_window(rid, now)
             return None
         if kind == 'emit':
             # P4: the sender finished its transmission; the first hop needs the channel.
