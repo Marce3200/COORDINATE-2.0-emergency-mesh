@@ -105,8 +105,9 @@ class ManyToOne:
         self._uplink_seq = 0
         self.in_downlink: Dict[int, object] = {}
         self.gateway_arrival: Dict[int, float] = {}
-        self.mesh_times: List[float] = []
-        self.gateway_times: List[float] = []
+        # Running sums (count, total) instead of lists, so long runs use little memory.
+        self.mesh_times = [0, 0.0]
+        self.gateway_times = [0, 0.0]
         self.max_uplink_queue = 0
         # P4: shared mesh channel (single server, FCFS).
         self.contention = bool(getattr(cfg, 'CHANNEL_CONTENTION', False))
@@ -114,8 +115,13 @@ class ManyToOne:
         self.channel_since = 0.0
         self.channel_queue = deque()
         self.channel_busy_time = 0.0
-        self.channel_waits: List[float] = []
+        self.channel_waits = [0, 0.0]
         self.max_channel_queue = 0
+        # Validation against JMVA: station statistics after STATS_WARMUP (needs P4).
+        self.net = None
+        if self.contention:
+            from .station_stats import NetworkStats
+            self.net = NetworkStats(float(getattr(cfg, 'STATS_WARMUP', 0.0)))
         self.stats = {
             'failed_nodes': len(self.failed_nodes),
             'isolated_nodes': len(self.isolated),
@@ -199,8 +205,16 @@ class ManyToOne:
                 pending.append(neighbour)
         return None
 
+    @staticmethod
+    def _add(acc, value):
+        acc[0] += 1
+        acc[1] += value
+
     def minimum_delivery_time(self, origin) -> float:
-        distance = origin.getProximity().get(self.gateway)
+        # distance = origin.getProximity().get(self.gateway)
+        if not hasattr(self, '_gateway_distance'):
+            self._gateway_distance = self.gateway.getProximity()
+        distance = self._gateway_distance.get(origin)
         if distance is None:
             return 0.0
         if self.link_times:
@@ -211,6 +225,10 @@ class ManyToOne:
     # ------------------------------------------------------------------ P3: uplink and downlink
     def at_gateway(self, item, now: float):
         """The message reached the gateway: queue it for the uplink."""
+        if self.net is not None:
+            self.net['channel'].add_residence(getattr(item, '_channel_time', 0.0), getattr(item, '_created_at', now))
+            self.net['channel'].complete(now)
+            self.net['uplink'].arrive(now)
         self.gateway_arrival[item.getIdx()] = now
         self.uplink_queue.append(item)
         self.max_uplink_queue = max(self.max_uplink_queue, len(self.uplink_queue))
@@ -230,6 +248,12 @@ class ManyToOne:
             return
         item = self.uplink_busy[1]
         self.uplink_busy = None
+        if self.net is not None:
+            arrival = self.gateway_arrival[item.getIdx()]
+            self.net['uplink'].depart(now)
+            self.net['uplink'].add_residence(now - arrival, arrival)
+            self.net['downlink'].arrive(now)
+            item._uplink_done = now
         self.in_downlink[item.getIdx()] = item
         self.clock.scheduleEvent(f'm2o-down-{item.getIdx()}', [self.cfg.DOWNLINK_TIME], ['_'], [self.cfg.LINK_DISTR])
         self._start_uplink(now)
@@ -238,17 +262,20 @@ class ManyToOne:
         item = self.in_downlink.pop(idx, None)
         if item is None:
             return None
+        if self.net is not None:
+            self.net['downlink'].depart(now)
+            self.net['downlink'].add_residence(now - item._uplink_done, item._uplink_done)
         self.space.deliverItem(item)
         if self.cfg.LOG_DELIVERY:
             item._log(now, 'deliver')
         arrival = self.gateway_arrival[idx]
-        self.gateway_times.append(now - arrival)
+        self._add(self.gateway_times, now - arrival)
         return item
 
     def record_mesh_time(self, created_at: float, idx: int):
         arrival = self.gateway_arrival.pop(idx, None)
         if arrival is not None:
-            self.mesh_times.append(arrival - created_at)
+            self._add(self.mesh_times, arrival - created_at)
 
     def expire_at_gateway(self, item):
         idx = item.getIdx()
@@ -265,6 +292,9 @@ class ManyToOne:
 
     # ------------------------------------------------------------------ P4: shared channel
     def request_channel(self, bot, now: float):
+        if self.net is not None:
+            self.net['channel'].arrive(now)
+            bot._channel_requested = now
         if self.channel_holder is None:
             self._grant_channel(bot, now, now)
         else:
@@ -274,7 +304,7 @@ class ManyToOne:
     def _grant_channel(self, bot, requested_at: float, now: float):
         self.channel_holder = bot
         self.channel_since = now
-        self.channel_waits.append(now - requested_at)
+        self._add(self.channel_waits, now - requested_at)
         self.clock.scheduleEvent(f'move-{bot.getIdx()}', [self.cfg.HOP_TIME], ['_'], [self.cfg.LINK_DISTR])
 
     def release_channel(self, bot, now: float):
@@ -282,9 +312,19 @@ class ManyToOne:
             return
         self.channel_busy_time += now - self.channel_since
         self.channel_holder = None
+        if self.net is not None:
+            # One departure per hop; throughput counts messages (see at_gateway).
+            self.net['channel'].depart(now, count=False)
+            if bot.item is not None:
+                bot.item._channel_time = getattr(bot.item, '_channel_time', 0.0) + now - bot._channel_requested
         if self.channel_queue:
             nxt, requested_at = self.channel_queue.popleft()
             self._grant_channel(nxt, requested_at, now)
+
+    def on_retire(self, bot):
+        """Free a retired forwarding process; its index is never used again."""
+        if 0 <= bot.getIdx() < len(self.bots) and self.bots[bot.getIdx()] is bot:
+            self.bots[bot.getIdx()] = None
 
     def channel_forget(self, bot, now: float):
         if self.channel_holder is bot:
@@ -293,12 +333,14 @@ class ManyToOne:
         for entry in list(self.channel_queue):
             if entry[0] is bot:
                 self.channel_queue.remove(entry)
+                if self.net is not None:
+                    self.net['channel'].depart(now, count=False)
 
     def channel_metrics(self, end_time: float) -> Dict[str, float]:
         busy = self.channel_busy_time
         if self.channel_holder is not None:
             busy += end_time - self.channel_since
-        mean = lambda xs: sum(xs) / len(xs) if xs else None
+        mean = lambda acc: acc[1] / acc[0] if acc[0] else None
         return {
             'channel_utilization': busy / end_time if end_time > 0 else 0.0,
             'avg_channel_wait_s': mean(self.channel_waits),
@@ -306,7 +348,7 @@ class ManyToOne:
         }
 
     def link_metrics(self) -> Dict[str, float]:
-        mean = lambda xs: sum(xs) / len(xs) if xs else None
+        mean = lambda acc: acc[1] / acc[0] if acc[0] else None
         return {
             'avg_mesh_time_s': mean(self.mesh_times),
             'avg_gateway_time_s': mean(self.gateway_times),
@@ -325,6 +367,11 @@ class ManyToOne:
         bot = Robot(self.cfg, len(self.bots), False, self.space, self.logfile)
         bot.setLocation(room)
         self.bots.append(bot)
+        if self.net is not None:
+            self.net['emitter'].arrive(now)
+            bot._emit_started = now
+            if not hasattr(item, '_created_at'):
+                item._created_at = now
         bot.m2oLoad(item, route, now)
         return bot
 
@@ -396,6 +443,11 @@ class ManyToOne:
         if kind == 'emit':
             # P4: the sender finished its transmission; the first hop needs the channel.
             bot = self.bots[rid]
+            if bot is None:
+                return None
+            if self.net is not None:
+                self.net['emitter'].depart(now)
+                self.net['emitter'].add_residence(now - bot._emit_started, bot._emit_started)
             if not bot.retired:
                 self.request_channel(bot, now)
             return None

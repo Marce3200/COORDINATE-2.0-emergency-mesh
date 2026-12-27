@@ -137,6 +137,8 @@ def _build_cfg(config_path: str) -> Cfg:
     d.setdefault('LINK_DISTR', 'deterministic')
     # P4 (E4, channel contention, minimal version): requires LINK_TIMES.
     d.setdefault('CHANNEL_CONTENTION', False)
+    # Validation against JMVA: seconds discarded before measuring station statistics.
+    d.setdefault('STATS_WARMUP', 0.0)
     d.setdefault('MALICIOUS_FAKE_FAILURES', True)
     d.setdefault('FIND_ROUTE_STRATEGY', 'breadth')
     d.setdefault('INITIAL_ARCHITECTURE', 'semi-decentralized')
@@ -859,6 +861,8 @@ def _run(config_path, collect_tasks):
             elif event.startswith('move-'):
                 idx = int(event.split('-')[1])
                 bot = bots[idx]
+                if bot is None:
+                    continue  # P1: a retired forwarding process (never expected)
 
                 was_healthy = bot.isHealthy()
                 delivered_item = bot.move(ts)
@@ -1452,6 +1456,9 @@ def _run(config_path, collect_tasks):
                 metrics[f'm2o_{key}'] = value
         if m2o.contention:
             for key, value in m2o.channel_metrics(clock.getTime()).items():
+                metrics[f'm2o_{key}'] = value
+            # Validation against JMVA: per-station statistics after STATS_WARMUP.
+            for key, value in m2o.net.metrics(clock.getTime()).items():
                 metrics[f'm2o_{key}'] = value
     result = RunResult(logfile, wall_time, event_count, metrics, tasks)
     write_summary(result)

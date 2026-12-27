@@ -505,6 +505,8 @@ class Robot:
         self.optRoute = []
         self.retired = True
         self.space.robotPositionDict.pop(self, None)
+        if self.space.m2o is not None:
+            self.space.m2o.on_retire(self)
 
     def _m2oMove(self, simTime):
         """One hop of a single-message forwarding process."""
