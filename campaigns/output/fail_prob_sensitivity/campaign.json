@@ -1,0 +1,66 @@
+{
+  "name": "fail_prob_sensitivity",
+  "description": "Sensitivity of the transient relay failure probability (FAIL_PROB 0.05, 0.15, 0.30) at 600 messages/day, with 1, 4 and 36 satellites and 0 or 20 % failed nodes.",
+  "repetitions": 30,
+  "days": 30,
+  "base_seed": 1000,
+  "contact_plan": "scenarios/contact_windows/contact_plan_{satellites}sat_30d.csv",
+  "topology": "scenarios/topologies/reference_mesh_30.json",
+  "fixed": {
+    "ITEM_SPAWNING_DISTR": "exponential",
+    "LINK_DISTR": "deterministic",
+    "EMIT_TIME": 0.3287,
+    "HOP_TIME": 0.3287,
+    "UPLINK_SERVICE_TIME": 2.302,
+    "DOWNLINK_TIME": 0.0208,
+    "CHANNEL_CONTENTION": true,
+    "COMM_FAIL_PROB": 0.1,
+    "RECOVERY_TIME": 600,
+    "COMP_TIME": 0.03,
+    "DEADLINES": [
+      900,
+      1800,
+      3600,
+      21600
+    ],
+    "HOP_LIMIT": 7
+  },
+  "mechanisms": {
+    "CE": {
+      "ARCHITECTURE": "centralized-impprox",
+      "COMM_TIME": 2.302
+    },
+    "SD": {
+      "ARCHITECTURE": "semi-decentralized",
+      "COMM_TIME": 0.3287
+    },
+    "FD": {
+      "ARCHITECTURE": "decentralized",
+      "COMM_TIME": 0.3287
+    }
+  },
+  "factors": {
+    "mechanism": [
+      "CE",
+      "SD",
+      "FD"
+    ],
+    "satellites": [
+      1,
+      4,
+      36
+    ],
+    "messages_per_day": [
+      600
+    ],
+    "failed_fraction": [
+      0.0,
+      0.2
+    ],
+    "fail_prob": [
+      0.05,
+      0.15,
+      0.3
+    ]
+  }
+}
