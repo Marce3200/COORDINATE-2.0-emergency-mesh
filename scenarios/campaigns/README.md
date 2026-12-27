@@ -1,0 +1,22 @@
+# Campaigns (P7)
+
+| File | Purpose |
+|---|---|
+| `h1_h4.json` | Main campaign: 108 points (3 mechanisms x 1, 4, 12, 36 satellites x 200, 600, 1600 messages/day x 0, 20, 40 % failed nodes), 30 repetitions of 30 days, unlimited gateway buffer, no warm-up. |
+| `fail_prob_sensitivity.json` | Sensitivity of the transient relay failure probability: `FAIL_PROB` 0.05, 0.15 and 0.30 x 3 mechanisms x 1, 4, 36 satellites x 600 messages/day x 0 and 20 % failed nodes (54 points). |
+| `h5_buffer.json` | H5 sub-campaign: the points of `h1_h4` whose mean maximum buffer occupancy exceeds 156, with capacities 156 and 11,000 and the policies `block` and `drop_newest`. Run it after `h1_h4`. |
+
+Both use the geometric mesh in `scenarios/topologies/reference_mesh_30.json` (30 nodes in 10 x 10 km, gateway at the centre, 2.5 km range; 1.80 hops and 6.2 neighbours on average), built by `scripts/generate_topology.py`, and a Meshtastic hop limit of 7 (`HOP_LIMIT`).
+
+```bash
+python scripts/run_campaign.py scenarios/campaigns/h1_h4.json --dry-run
+python scripts/run_campaign.py scenarios/campaigns/h1_h4.json --workers 14
+python scripts/run_campaign.py scenarios/campaigns/h5_buffer.json --workers 14
+python scripts/run_campaign.py scenarios/campaigns/fail_prob_sensitivity.json --workers 14
+```
+
+Results go to `campaigns/output/<name>/`: `runs.csv` (one row per run, with its seed), `summary.csv` (mean, standard deviation and 95 % half-width per point) and `campaign.json` (the exact specification used). An interrupted campaign resumes from `runs.csv`.
+
+Repetition `r` uses seed `base_seed + r` in every point, so the mechanisms face the same arrivals and the same failed nodes. Late fractions (`m2o_late_fraction_15min`, `30min`, `60min`, `360min`) count only messages created at least one deadline before the end; unreachable, dropped and undelivered messages count as late.
+
+Transient relay failures: `FAIL_PROB` is 0.15 per hop in the main campaigns, with 0.05 and 0.30 in the sensitivity campaign. No study measures transient LoRa relay failures in disasters directly; the values are derived from field packet delivery ratios of LoRa mesh networks (92 % for Meshtastic in Zurich, 75 % for an urban ESP32 mesh, spread over 1.8 hops) and from cell sites out of service in disasters (17 % peak in Florida after Hurricane Ian, mostly power and backhaul; 38 % in DeSoto County; 47 % of base stations in Coquimbo, July 2026). `RECOVERY_TIME` (600 s), `COMM_FAIL_PROB` (0.1) and `COMP_TIME` (0.03 s) come from the COORDINATE 2.0 reference configuration (`scripts/leonardo/fault_reference.json`).

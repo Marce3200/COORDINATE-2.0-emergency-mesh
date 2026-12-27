@@ -102,11 +102,20 @@ class ManyToOne:
         if not survivors:
             raise ValueError('No origin node survives the failed nodes')
         self.origins = survivors
-        self.isolated = {room for room in self.origins if self.route(room, self.gateway, 0.0) is None}
+        # P7: HOP_LIMIT (Meshtastic hop limit; None = no limit) bounds the hops of each message.
+        self.hop_limit = getattr(cfg, 'HOP_LIMIT', None)
+        # self.isolated = {room for room in self.origins if self.route(room, self.gateway, 0.0) is None}
+        self.isolated = {room for room in self.origins
+                         if self.route(room, self.gateway, 0.0, self.hop_limit) is None}
         if self.isolated and not self.failed_nodes:
             raise ValueError('Some ORIGIN_NODES have no route to the GATEWAY')
         self.pending: Dict[int, dict] = {}
         self._rescue_idx = 0
+        # P7: creation times of every generated message and (creation, latency) of each delivery.
+        self.deadlines = [float(d) for d in getattr(cfg, 'DEADLINES', [900, 1800, 3600, 21600])]
+        self.creation_times: List[float] = []
+        self.delivered_created: List[float] = []
+        self.delivered_latency: List[float] = []
         # P3: uplink at the gateway (single server, FCFS) and downlink delay.
         self.link_times = bool(getattr(cfg, 'LINK_TIMES', False))
         self.uplink_queue = deque()
@@ -162,6 +171,7 @@ class ManyToOne:
             'reforwarded_by_timeout': 0,
             'coordination_messages_lost': 0,
             'waits_for_recovery': 0,
+            'hop_limit_losses': 0,
         }
 
     # ------------------------------------------------------------------ P2: failed nodes
@@ -191,8 +201,43 @@ class ManyToOne:
     def is_reachable(self, origin) -> bool:
         return origin not in self.isolated
 
-    def count_unreachable(self):
+    def count_unreachable(self, now: float = None):
         self.stats['unreachable_messages'] += 1
+        if now is not None:
+            # P7: an unreachable message is generated and never delivered.
+            self.creation_times.append(now)
+
+    # ------------------------------------------------------------------ P7: deadline metrics
+    def record_creation(self, now: float):
+        self.creation_times.append(now)
+
+    def record_delivery(self, created_at: float, latency: float):
+        self.delivered_created.append(created_at)
+        self.delivered_latency.append(latency)
+
+    def deadline_metrics(self, end_time: float) -> Dict[str, float]:
+        """Share of generated messages not delivered within each deadline (no discard by age).
+
+        Only messages created at least one deadline before the end are counted, so a
+        message still in transit at the end is never counted as on time or as late
+        before its deadline has passed. Unreachable and dropped messages count as late.
+        """
+        created = np.asarray(self.creation_times, dtype=float)
+        delivered_created = np.asarray(self.delivered_created, dtype=float)
+        latency = np.asarray(self.delivered_latency, dtype=float)
+        generated = len(created)
+        metrics = {
+            'generated_messages': generated,
+            'undelivered_fraction': 1.0 - len(latency) / generated if generated else 0.0,
+        }
+        for deadline in self.deadlines:
+            cutoff = end_time - deadline
+            eligible = int(np.count_nonzero(created <= cutoff))
+            on_time = int(np.count_nonzero((delivered_created <= cutoff) & (latency <= deadline)))
+            label = f'{int(round(deadline / 60))}min'
+            metrics[f'late_fraction_{label}'] = 1.0 - on_time / eligible if eligible else None
+            metrics[f'deadline_eligible_{label}'] = eligible
+        return metrics
 
     def failed_node_ids(self):
         return sorted(room.getIdx() for room in self.failed_nodes)
@@ -208,18 +253,24 @@ class ManyToOne:
     def is_down(self, room, now: float) -> bool:
         return self.down_until.get(room, -1.0) > now
 
-    def route(self, start, target, now: float) -> Optional[List]:
+    def route(self, start, target, now: float, max_hops: Optional[int] = None) -> Optional[List]:
         """Shortest hop route from start to target avoiding relays that are down.
 
         Returns the list of rooms after start (empty when start == target), or
-        None when every route crosses a relay that is currently down.
+        None when every route crosses a relay that is currently down or, with
+        max_hops (P7, HOP_LIMIT), when every route is longer than max_hops.
         """
         if start == target:
             return []
+        if max_hops is not None and max_hops < 1:
+            return None
         previous = {start: None}
+        depth = {start: 0}
         pending = deque([start])
         while pending:
             room = pending.popleft()
+            if max_hops is not None and depth[room] >= max_hops:
+                continue
             neighbours = list(room.getAdjacentRooms())
             random.shuffle(neighbours)
             for neighbour in neighbours:
@@ -228,6 +279,7 @@ class ManyToOne:
                 if neighbour != target and self.is_down(neighbour, now):
                     continue
                 previous[neighbour] = room
+                depth[neighbour] = depth[room] + 1
                 if neighbour == target:
                     path = [target]
                     while previous[path[-1]] != start:
@@ -551,8 +603,15 @@ class ManyToOne:
     # ------------------------------------------------------------------ robots
     def spawn(self, item, room, now: float):
         """Create a forwarding robot for item at room, or wait if no route exists."""
-        route = self.route(room, self.gateway, now)
+        # route = self.route(room, self.gateway, now)
+        budget = None if self.hop_limit is None else self.hop_limit - getattr(item, '_hops', 0)
+        route = self.route(room, self.gateway, now, budget)
         if route is None:
+            upcoming = [t for t in self.down_until.values() if now < t < math.inf]
+            if not upcoming and budget is not None:
+                # P7: no route within the remaining hops and no relay will recover.
+                self._lose_to_hop_limit(item, now)
+                return None
             self._wait_for_recovery(item, room, now)
             return None
         from .core import Robot
@@ -566,6 +625,14 @@ class ManyToOne:
                 item._created_at = now
         bot.m2oLoad(item, route, now)
         return bot
+
+    def _lose_to_hop_limit(self, item, now: float):
+        self.stats['hop_limit_losses'] += 1
+        self.clock.removeEvent(f'expire-{item.getIdx()}')
+        if item in self.space.availItems:
+            self.space.availItems.remove(item)
+        if self.cfg.LOG_DELIVERY:
+            item._log(now, 'drop')
 
     def _wait_for_recovery(self, item, room, now: float):
         # upcoming = [t for t in self.down_until.values() if t > now]

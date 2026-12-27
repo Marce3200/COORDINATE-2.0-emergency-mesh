@@ -1,0 +1,66 @@
+{
+  "name": "h1_h4",
+  "description": "Main campaign (H1 to H4): 108 points, unlimited gateway buffer, no warm-up.",
+  "repetitions": 30,
+  "days": 30,
+  "base_seed": 1000,
+  "contact_plan": "scenarios/contact_windows/contact_plan_{satellites}sat_30d.csv",
+  "topology": "scenarios/topologies/reference_mesh_30.json",
+  "fixed": {
+    "ITEM_SPAWNING_DISTR": "exponential",
+    "LINK_DISTR": "deterministic",
+    "EMIT_TIME": 0.3287,
+    "HOP_TIME": 0.3287,
+    "UPLINK_SERVICE_TIME": 2.302,
+    "DOWNLINK_TIME": 0.0208,
+    "CHANNEL_CONTENTION": true,
+    "FAIL_PROB": 0.15,
+    "COMM_FAIL_PROB": 0.1,
+    "RECOVERY_TIME": 600,
+    "COMP_TIME": 0.03,
+    "DEADLINES": [
+      900,
+      1800,
+      3600,
+      21600
+    ],
+    "HOP_LIMIT": 7
+  },
+  "mechanisms": {
+    "CE": {
+      "ARCHITECTURE": "centralized-impprox",
+      "COMM_TIME": 2.302
+    },
+    "SD": {
+      "ARCHITECTURE": "semi-decentralized",
+      "COMM_TIME": 0.3287
+    },
+    "FD": {
+      "ARCHITECTURE": "decentralized",
+      "COMM_TIME": 0.3287
+    }
+  },
+  "factors": {
+    "mechanism": [
+      "CE",
+      "SD",
+      "FD"
+    ],
+    "satellites": [
+      1,
+      4,
+      12,
+      36
+    ],
+    "messages_per_day": [
+      200,
+      600,
+      1600
+    ],
+    "failed_fraction": [
+      0.0,
+      0.2,
+      0.4
+    ]
+  }
+}

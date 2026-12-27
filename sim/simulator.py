@@ -142,6 +142,10 @@ def _build_cfg(config_path: str) -> Cfg:
     # P6: finite gateway buffer (None = unlimited) and the policy when it is full.
     d.setdefault('GATEWAY_BUFFER_CAPACITY', None)
     d.setdefault('BUFFER_POLICY', 'block')
+    # P7: deadlines (s) for the late-fraction metrics; 30 min is the reference.
+    d.setdefault('DEADLINES', [900, 1800, 3600, 21600])
+    # P7: Meshtastic hop limit (3 by default in the firmware, 7 at most); None = no limit.
+    d.setdefault('HOP_LIMIT', None)
     # Validation against JMVA: seconds discarded before measuring station statistics.
     d.setdefault('STATS_WARMUP', 0.0)
     d.setdefault('MALICIOUS_FAKE_FAILURES', True)
@@ -618,6 +622,12 @@ def _run(config_path, collect_tasks):
             raise ValueError('GATEWAY_BUFFER_CAPACITY requires LINK_TIMES')
         if int(capacity) != capacity or capacity < 1:
             raise ValueError('GATEWAY_BUFFER_CAPACITY must be a positive integer')
+    hop_limit = getattr(cfg, 'HOP_LIMIT', None)
+    if hop_limit is not None:
+        if not many_to_one:
+            raise ValueError('HOP_LIMIT requires MANY_TO_ONE')
+        if int(hop_limit) != hop_limit or hop_limit < 1:
+            raise ValueError('HOP_LIMIT must be a positive integer')
     if getattr(cfg, 'BUFFER_POLICY', 'block') not in ('block', 'drop_newest'):
         raise ValueError("BUFFER_POLICY must be 'block' or 'drop_newest'")
     arrival_targets = targets if targets is not None else [i for i in range(len(topo)) if i != cfg.SOURCE]
@@ -823,7 +833,8 @@ def _run(config_path, collect_tasks):
                     origin = m2o.pick_origin(rng)
                     if not m2o.is_reachable(origin):
                         # P2: a survivor cut off from the gateway; counted apart, no latency.
-                        m2o.count_unreachable()
+                        # m2o.count_unreachable()
+                        m2o.count_unreachable(ts)
                         if variable_arrivals:
                             phased_arrivals.schedule_next(clock)
                         else:
@@ -844,6 +855,8 @@ def _run(config_path, collect_tasks):
                     item = Item(cfg, logfile, itemIdx, space, ts, target=trg)
                     space.newItem(item)
                 item_create_times[itemIdx] = ts  # Track creation time
+                if many_to_one:
+                    m2o.record_creation(ts)
                 # item_min_delivery_times[itemIdx] = _minimum_delivery_time(cfg, space, item.getTarget())
                 if many_to_one:
                     item_min_delivery_times[itemIdx] = m2o.minimum_delivery_time(origin)
@@ -898,6 +911,9 @@ def _run(config_path, collect_tasks):
                     delivery_latency = ts - item_create_times.pop(item_id)
                     relative_latency = max(0.0, delivery_latency - min_delivery_time)
                     deliveries.append((delivery_latency, relative_latency))
+                    if m2o is not None:
+                        # P7: creation time and latency for the deadline metrics.
+                        m2o.record_delivery(ts - delivery_latency, delivery_latency)
                     if collect_tasks:
                         tasks[item_id].outcome = 'deliver'
                         tasks[item_id].ended_at = ts
@@ -921,6 +937,9 @@ def _run(config_path, collect_tasks):
                     delivery_latency = ts - item_create_times.pop(item_id)
                     relative_latency = max(0.0, delivery_latency - min_delivery_time)
                     deliveries.append((delivery_latency, relative_latency))
+                    if m2o is not None:
+                        # P7: creation time and latency for the deadline metrics.
+                        m2o.record_delivery(ts - delivery_latency, delivery_latency)
                     if collect_tasks:
                         tasks[item_id].outcome = 'deliver'
                         tasks[item_id].ended_at = ts
@@ -1466,6 +1485,9 @@ def _run(config_path, collect_tasks):
         generated = itemIdx + m2o.stats['unreachable_messages']
         metrics['m2o_unreachable_fraction'] = m2o.stats['unreachable_messages'] / generated if generated else 0.0
         metrics['m2o_failed_node_ids'] = m2o.failed_node_ids()
+        # P7: late fraction for each deadline (DEADLINES, in seconds).
+        for key, value in m2o.deadline_metrics(cfg.SIM_TIME).items():
+            metrics[f'm2o_{key}'] = value
         if m2o.link_times:
             for key, value in m2o.link_metrics().items():
                 metrics[f'm2o_{key}'] = value

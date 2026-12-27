@@ -72,3 +72,4 @@ slurm_logs/*.err
 # (the rules above ignore every CSV and every results/ or data/ folder).
 !scenarios/contact_windows/*.csv
 !validation/output/*.csv
+!campaigns/output/*/*.csv

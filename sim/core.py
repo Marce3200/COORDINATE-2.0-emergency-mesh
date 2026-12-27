@@ -535,6 +535,8 @@ class Robot:
             self.m2oRetire()
             self.space.m2o.on_relay_failure(item, previousRoom, nextRoom, simTime)
             return None
+        # P7: hops travelled by this copy of the message (Meshtastic hop limit).
+        self.item._hops = getattr(self.item, '_hops', 0) + 1
         if nextRoom == self.destination:
             return self._m2oDeliver(simTime)
         # self.space.clock.scheduleEvent(f'move-{self.getIdx()}', [self.cfg.MOVEMENT_TIME], [self.cfg.MOVEMENT_TRACE], [self.cfg.MOVEMENT_DISTR])
