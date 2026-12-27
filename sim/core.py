@@ -467,12 +467,26 @@ class Robot:
         self.optRoute = list(route)
         if self.cfg.LOG_LOAD:
             self._log(simTime, 'startLoading')
-        self.space.clock.scheduleEvent(
-            f'move-{self.getIdx()}',
-            [self.cfg.LOAD_TIME, self.cfg.MOVEMENT_TIME, self.cfg.DROP_TIME],
-            [self.cfg.LOAD_TRACE, self.cfg.MOVEMENT_TRACE, self.cfg.DROP_TRACE],
-            [self.cfg.LOAD_DISTR, self.cfg.MOVEMENT_DISTR, self.cfg.DROP_DISTR],
-        )
+        # self.space.clock.scheduleEvent(
+        #     f'move-{self.getIdx()}',
+        #     [self.cfg.LOAD_TIME, self.cfg.MOVEMENT_TIME, self.cfg.DROP_TIME],
+        #     [self.cfg.LOAD_TRACE, self.cfg.MOVEMENT_TRACE, self.cfg.DROP_TRACE],
+        #     [self.cfg.LOAD_DISTR, self.cfg.MOVEMENT_DISTR, self.cfg.DROP_DISTR],
+        # )
+        if getattr(self.cfg, 'LINK_TIMES', False):
+            # P3: the sender transmits (EMIT_TIME), then the first hop (HOP_TIME).
+            distr = self.cfg.LINK_DISTR
+            self.space.clock.scheduleEvent(
+                f'move-{self.getIdx()}',
+                [self.cfg.EMIT_TIME, self.cfg.HOP_TIME], ['_', '_'], [distr, distr],
+            )
+        else:
+            self.space.clock.scheduleEvent(
+                f'move-{self.getIdx()}',
+                [self.cfg.LOAD_TIME, self.cfg.MOVEMENT_TIME, self.cfg.DROP_TIME],
+                [self.cfg.LOAD_TRACE, self.cfg.MOVEMENT_TRACE, self.cfg.DROP_TRACE],
+                [self.cfg.LOAD_DISTR, self.cfg.MOVEMENT_DISTR, self.cfg.DROP_DISTR],
+            )
 
     def m2oRetire(self):
         """Remove this forwarding process from the simulation."""
@@ -508,11 +522,23 @@ class Robot:
             return None
         if nextRoom == self.destination:
             return self._m2oDeliver(simTime)
-        self.space.clock.scheduleEvent(f'move-{self.getIdx()}', [self.cfg.MOVEMENT_TIME], [self.cfg.MOVEMENT_TRACE], [self.cfg.MOVEMENT_DISTR])
+        # self.space.clock.scheduleEvent(f'move-{self.getIdx()}', [self.cfg.MOVEMENT_TIME], [self.cfg.MOVEMENT_TRACE], [self.cfg.MOVEMENT_DISTR])
+        if getattr(self.cfg, 'LINK_TIMES', False):
+            # P3: one LoRa mesh hop.
+            self.space.clock.scheduleEvent(f'move-{self.getIdx()}', [self.cfg.HOP_TIME], ['_'], [self.cfg.LINK_DISTR])
+        else:
+            self.space.clock.scheduleEvent(f'move-{self.getIdx()}', [self.cfg.MOVEMENT_TIME], [self.cfg.MOVEMENT_TRACE], [self.cfg.MOVEMENT_DISTR])
         return None
 
     def _m2oDeliver(self, simTime):
         item = self.item
+        if getattr(self.cfg, 'LINK_TIMES', False):
+            # P3: the message reaches the gateway and joins the uplink queue.
+            # It is delivered when the downlink to the ground finishes.
+            if self.cfg.LOG_DELIVERY: self._log(simTime, 'atGateway')
+            self.m2oRetire()
+            self.space.m2o.at_gateway(item, simTime)
+            return None
         if self.cfg.LOG_DELIVERY: self._log(simTime, 'deliver')
         self.space.deliverItem(item)
         self.m2oRetire()
@@ -1100,7 +1126,11 @@ class Space:
             bot = item.getUber()
             # bot.dropItem(simTime, itemExpired=True)
             if getattr(self.cfg, 'MANY_TO_ONE', False):
-                bot.m2oRetire()
+                if bot is not None:
+                    bot.m2oRetire()
+                else:
+                    # P3: the item was waiting for or using the uplink.
+                    self.m2o.expire_at_gateway(item)
             else:
                 bot.dropItem(simTime, itemExpired=True)
         else:

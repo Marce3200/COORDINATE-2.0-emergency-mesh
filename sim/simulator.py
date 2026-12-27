@@ -128,6 +128,13 @@ def _build_cfg(config_path: str) -> Cfg:
     d.setdefault('MANY_TO_ONE', False)
     # P2 (failed nodes): requires MANY_TO_ONE; no failed nodes by default.
     d.setdefault('FAILED_NODE_FRACTION', 0.0)
+    # P3 (E3, link times): requires MANY_TO_ONE; times from the queueing model.
+    d.setdefault('LINK_TIMES', False)
+    d.setdefault('EMIT_TIME', 0.3287)
+    d.setdefault('HOP_TIME', 0.3287)
+    d.setdefault('UPLINK_SERVICE_TIME', 2.302)
+    d.setdefault('DOWNLINK_TIME', 0.0208)
+    d.setdefault('LINK_DISTR', 'deterministic')
     d.setdefault('MALICIOUS_FAKE_FAILURES', True)
     d.setdefault('FIND_ROUTE_STRATEGY', 'breadth')
     d.setdefault('INITIAL_ARCHITECTURE', 'semi-decentralized')
@@ -583,6 +590,15 @@ def _run(config_path, collect_tasks):
             raise ValueError('MANY_TO_ONE requires N_MALICIOUS = 0')
     elif float(getattr(cfg, 'FAILED_NODE_FRACTION', 0.0)) > 0 or getattr(cfg, 'FAILED_NODES', None):
         raise ValueError('FAILED_NODE_FRACTION and FAILED_NODES require MANY_TO_ONE')
+    if bool(getattr(cfg, 'LINK_TIMES', False)):
+        if not many_to_one:
+            raise ValueError('LINK_TIMES requires MANY_TO_ONE')
+        if cfg.LINK_DISTR not in ('exponential', 'deterministic', 'uniform'):
+            raise ValueError('LINK_DISTR must be exponential, deterministic or uniform')
+        for name in ('EMIT_TIME', 'HOP_TIME', 'UPLINK_SERVICE_TIME', 'DOWNLINK_TIME'):
+            value = float(getattr(cfg, name))
+            if not isfinite(value) or value < 0:
+                raise ValueError(f'{name} must be finite and nonnegative')
     arrival_targets = targets if targets is not None else [i for i in range(len(topo)) if i != cfg.SOURCE]
     transitions = _phase_transitions(cfg, vars(cfg).pop('PHASES', None))
     phased_arrivals = _PhasedArrivals(cfg, transitions, seed) if transitions else None
@@ -852,6 +868,9 @@ def _run(config_path, collect_tasks):
                     delivered_window.append(ts)
                     delivered_window = _prune_times(delivered_window, ts, latency_window_duration)
                     item_id = delivered_item.getIdx()
+                    if m2o is not None:
+                        # P3: time from creation to the gateway (mesh part of the latency).
+                        m2o.record_mesh_time(item_create_times[item_id], item_id)
                     min_delivery_time = item_min_delivery_times.pop(item_id)
                     delivery_latency = ts - item_create_times.pop(item_id)
                     relative_latency = max(0.0, delivery_latency - min_delivery_time)
@@ -867,7 +886,23 @@ def _run(config_path, collect_tasks):
                             minimum_delivery_time=min_delivery_time,
                         )
             elif m2o is not None and m2o.handles(event):
-                m2o.process(event, ts)
+                # m2o.process(event, ts)
+                delivered_item = m2o.process(event, ts)
+                if delivered_item is not None:
+                    # P3: delivered after the uplink and the downlink (end to end).
+                    delivered_window.append(ts)
+                    delivered_window = _prune_times(delivered_window, ts, latency_window_duration)
+                    item_id = delivered_item.getIdx()
+                    m2o.record_mesh_time(item_create_times[item_id], item_id)
+                    min_delivery_time = item_min_delivery_times.pop(item_id)
+                    delivery_latency = ts - item_create_times.pop(item_id)
+                    relative_latency = max(0.0, delivery_latency - min_delivery_time)
+                    deliveries.append((delivery_latency, relative_latency))
+                    if collect_tasks:
+                        tasks[item_id].outcome = 'deliver'
+                        tasks[item_id].ended_at = ts
+                    latency_window.append((ts, relative_latency))
+                    latency_window = [(t, lat) for t, lat in latency_window if ts - t <= latency_window_duration]
             elif event.startswith('recovery-'):
                 idx = int(event.split('-')[1]); bots[idx].recovery(ts)
                 recovered_count += 1
@@ -1408,6 +1443,9 @@ def _run(config_path, collect_tasks):
         generated = itemIdx + m2o.stats['unreachable_messages']
         metrics['m2o_unreachable_fraction'] = m2o.stats['unreachable_messages'] / generated if generated else 0.0
         metrics['m2o_failed_node_ids'] = m2o.failed_node_ids()
+        if m2o.link_times:
+            for key, value in m2o.link_metrics().items():
+                metrics[f'm2o_{key}'] = value
     result = RunResult(logfile, wall_time, event_count, metrics, tasks)
     write_summary(result)
     print(os.path.basename(logfile), '--> Simulation time (wall):', wall_time, f'({event_count} events)')

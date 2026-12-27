@@ -19,6 +19,16 @@
 #     surviving nodes; messages from survivors with no route to the gateway
 #     are counted as unreachable and excluded from latency.
 #
+# Work package P3 (E3, link times) adds, with LINK_TIMES enabled:
+#   * EMIT_TIME for the sender and HOP_TIME per LoRa mesh hop;
+#   * an uplink at the gateway: one radio, FCFS queue, UPLINK_SERVICE_TIME
+#     per message (continuous until contact windows are added in P5);
+#   * DOWNLINK_TIME to the ground, a pure delay. A message is delivered when
+#     the downlink ends, so latency is end to end.
+#   * LINK_DISTR applies to all four times: 'exponential' to validate against
+#     the product-form queueing network (JMVA), 'deterministic' for the
+#     campaign, since LoRa airtime is fixed for a given packet size.
+#
 # The coordination mechanism decides how fast the re-forwarding starts:
 #   * CE  (centralized-*):      request to the coordinator, decision, command;
 #   * SD  (semi-decentralized): request to a neighbour within SD_COORDINATION_HOPS;
@@ -81,6 +91,16 @@ class ManyToOne:
             raise ValueError('Some ORIGIN_NODES have no route to the GATEWAY')
         self.pending: Dict[int, dict] = {}
         self._rescue_idx = 0
+        # P3: uplink at the gateway (single server, FCFS) and downlink delay.
+        self.link_times = bool(getattr(cfg, 'LINK_TIMES', False))
+        self.uplink_queue = deque()
+        self.uplink_busy = None
+        self._uplink_seq = 0
+        self.in_downlink: Dict[int, object] = {}
+        self.gateway_arrival: Dict[int, float] = {}
+        self.mesh_times: List[float] = []
+        self.gateway_times: List[float] = []
+        self.max_uplink_queue = 0
         self.stats = {
             'failed_nodes': len(self.failed_nodes),
             'isolated_nodes': len(self.isolated),
@@ -168,7 +188,74 @@ class ManyToOne:
         distance = origin.getProximity().get(self.gateway)
         if distance is None:
             return 0.0
+        if self.link_times:
+            return (float(self.cfg.EMIT_TIME) + distance * float(self.cfg.HOP_TIME)
+                    + float(self.cfg.UPLINK_SERVICE_TIME) + float(self.cfg.DOWNLINK_TIME))
         return max(0.0, float(self.cfg.LOAD_TIME) + distance * float(self.cfg.MOVEMENT_TIME) + float(self.cfg.DROP_TIME))
+
+    # ------------------------------------------------------------------ P3: uplink and downlink
+    def at_gateway(self, item, now: float):
+        """The message reached the gateway: queue it for the uplink."""
+        self.gateway_arrival[item.getIdx()] = now
+        self.uplink_queue.append(item)
+        self.max_uplink_queue = max(self.max_uplink_queue, len(self.uplink_queue))
+        self._start_uplink(now)
+
+    def _start_uplink(self, now: float):
+        if self.uplink_busy is not None or not self.uplink_queue:
+            return
+        item = self.uplink_queue.popleft()
+        seq = self._uplink_seq
+        self._uplink_seq += 1
+        self.uplink_busy = (seq, item)
+        self.clock.scheduleEvent(f'm2o-up-{seq}', [self.cfg.UPLINK_SERVICE_TIME], ['_'], [self.cfg.LINK_DISTR])
+
+    def _finish_uplink(self, seq: int, now: float):
+        if self.uplink_busy is None or self.uplink_busy[0] != seq:
+            return
+        item = self.uplink_busy[1]
+        self.uplink_busy = None
+        self.in_downlink[item.getIdx()] = item
+        self.clock.scheduleEvent(f'm2o-down-{item.getIdx()}', [self.cfg.DOWNLINK_TIME], ['_'], [self.cfg.LINK_DISTR])
+        self._start_uplink(now)
+
+    def _finish_downlink(self, idx: int, now: float):
+        item = self.in_downlink.pop(idx, None)
+        if item is None:
+            return None
+        self.space.deliverItem(item)
+        if self.cfg.LOG_DELIVERY:
+            item._log(now, 'deliver')
+        arrival = self.gateway_arrival[idx]
+        self.gateway_times.append(now - arrival)
+        return item
+
+    def record_mesh_time(self, created_at: float, idx: int):
+        arrival = self.gateway_arrival.pop(idx, None)
+        if arrival is not None:
+            self.mesh_times.append(arrival - created_at)
+
+    def expire_at_gateway(self, item):
+        idx = item.getIdx()
+        if item in self.uplink_queue:
+            self.uplink_queue.remove(item)
+        elif self.uplink_busy is not None and self.uplink_busy[1] is item:
+            self.clock.removeEvent(f'm2o-up-{self.uplink_busy[0]}')
+            self.uplink_busy = None
+            self._start_uplink(self.clock.getTime())
+        elif idx in self.in_downlink:
+            self.in_downlink.pop(idx)
+            self.clock.removeEvent(f'm2o-down-{idx}')
+        self.gateway_arrival.pop(idx, None)
+
+    def link_metrics(self) -> Dict[str, float]:
+        mean = lambda xs: sum(xs) / len(xs) if xs else None
+        return {
+            'avg_mesh_time_s': mean(self.mesh_times),
+            'avg_gateway_time_s': mean(self.gateway_times),
+            'max_uplink_queue': self.max_uplink_queue,
+            'uplink_queue_at_end': len(self.uplink_queue) + (1 if self.uplink_busy else 0),
+        }
 
     # ------------------------------------------------------------------ robots
     def spawn(self, item, room, now: float):
@@ -244,7 +331,13 @@ class ManyToOne:
         return event.startswith('m2o-')
 
     def process(self, event: str, now: float):
+        """Handle an m2o event. Returns the delivered item, if any (P3)."""
         kind, rid = event.split('-')[1], int(event.split('-')[2])
+        if kind == 'up':
+            self._finish_uplink(rid, now)
+            return None
+        if kind == 'down':
+            return self._finish_downlink(rid, now)
         rescue = self.pending.get(rid)
         if rescue is None:
             return
