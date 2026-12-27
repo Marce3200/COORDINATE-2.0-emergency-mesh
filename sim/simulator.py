@@ -126,6 +126,8 @@ def _build_cfg(config_path: str) -> Cfg:
     d.setdefault('TARGETS', -1)
     # P1 (many-to-one traffic): disabled by default, original behaviour unchanged.
     d.setdefault('MANY_TO_ONE', False)
+    # P2 (failed nodes): requires MANY_TO_ONE; no failed nodes by default.
+    d.setdefault('FAILED_NODE_FRACTION', 0.0)
     d.setdefault('MALICIOUS_FAKE_FAILURES', True)
     d.setdefault('FIND_ROUTE_STRATEGY', 'breadth')
     d.setdefault('INITIAL_ARCHITECTURE', 'semi-decentralized')
@@ -579,6 +581,8 @@ def _run(config_path, collect_tasks):
             raise ValueError('MANY_TO_ONE does not support dynamic-adaptation')
         if int(cfg.N_MALICIOUS) > 0:
             raise ValueError('MANY_TO_ONE requires N_MALICIOUS = 0')
+    elif float(getattr(cfg, 'FAILED_NODE_FRACTION', 0.0)) > 0 or getattr(cfg, 'FAILED_NODES', None):
+        raise ValueError('FAILED_NODE_FRACTION and FAILED_NODES require MANY_TO_ONE')
     arrival_targets = targets if targets is not None else [i for i in range(len(topo)) if i != cfg.SOURCE]
     transitions = _phase_transitions(cfg, vars(cfg).pop('PHASES', None))
     phased_arrivals = _PhasedArrivals(cfg, transitions, seed) if transitions else None
@@ -780,6 +784,14 @@ def _run(config_path, collect_tasks):
                     # P1: random origin other than the gateway; the gateway is the only target.
                     rng = phased_arrivals.rng if variable_arrivals else None
                     origin = m2o.pick_origin(rng)
+                    if not m2o.is_reachable(origin):
+                        # P2: a survivor cut off from the gateway; counted apart, no latency.
+                        m2o.count_unreachable()
+                        if variable_arrivals:
+                            phased_arrivals.schedule_next(clock)
+                        else:
+                            clock.scheduleEvent('item', [cfg.ITEM_SPAWNING_TIME], [cfg.ITEM_SPAWNING_TRACE], [cfg.ITEM_SPAWNING_DISTR])
+                        continue
                     item = Item(cfg, logfile, itemIdx, space, ts, target=m2o.gateway, rng=rng, origin=origin)
                     space.newItem(item, schedule_next=not variable_arrivals)
                     if variable_arrivals:
@@ -1392,6 +1404,10 @@ def _run(config_path, collect_tasks):
         # P1 (MANY_TO_ONE): relay failures and how each message was re-forwarded.
         for key, value in m2o.stats.items():
             metrics[f'm2o_{key}'] = value
+        # P2: share of generated messages that could not reach the gateway.
+        generated = itemIdx + m2o.stats['unreachable_messages']
+        metrics['m2o_unreachable_fraction'] = m2o.stats['unreachable_messages'] / generated if generated else 0.0
+        metrics['m2o_failed_node_ids'] = m2o.failed_node_ids()
     result = RunResult(logfile, wall_time, event_count, metrics, tasks)
     write_summary(result)
     print(os.path.basename(logfile), '--> Simulation time (wall):', wall_time, f'({event_count} events)')
