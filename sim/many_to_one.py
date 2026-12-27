@@ -60,6 +60,15 @@ from typing import Dict, List, Optional
 import numpy as np
 
 
+class Poll:
+    """P8: one polling message waiting for or holding the mesh channel."""
+    __slots__ = ('seq', 'requested_at')
+
+    def __init__(self, seq: int, requested_at: float):
+        self.seq = seq
+        self.requested_at = requested_at
+
+
 class ManyToOne:
     def __init__(self, cfg, space, rooms, clock, bots, logfile):
         self.cfg = cfg
@@ -157,6 +166,15 @@ class ManyToOne:
         self.channel_busy_time = 0.0
         self.channel_waits = [0, 0.0]
         self.max_channel_queue = 0
+        # P8 (H3, Are We There Yet?): periodic polling of neighbour state on the mesh channel.
+        self.poll_period = getattr(cfg, 'POLL_PERIOD', None)
+        self.poll_waits = [0, 0.0]
+        self.poll_residences = [0, 0.0]
+        self.polls_sent = 0
+        self._poll_seq = 0
+        self._polls_in_service: Dict[int, 'Poll'] = {}
+        if self.poll_period is not None:
+            self._start_polling()
         # Validation against JMVA: station statistics after STATS_WARMUP (needs P4).
         self.net = None
         if self.contention:
@@ -547,8 +565,77 @@ class ManyToOne:
     def _grant_channel(self, bot, requested_at: float, now: float):
         self.channel_holder = bot
         self.channel_since = now
+        if isinstance(bot, Poll):
+            # P8: a polling message holds the channel for POLL_SERVICE_TIME.
+            self._add(self.poll_waits, now - requested_at)
+            self._polls_in_service[bot.seq] = bot
+            self.clock.scheduleEvent(f'm2o-pollend-{bot.seq}', [self.poll_service_time], ['_'], [self.cfg.LINK_DISTR])
+            return
         self._add(self.channel_waits, now - requested_at)
         self.clock.scheduleEvent(f'move-{bot.getIdx()}', [self.cfg.HOP_TIME], ['_'], [self.cfg.LINK_DISTR])
+
+    # ------------------------------------------------------------------ P8: periodic polling (H3)
+    def _start_polling(self):
+        """Each surviving node polls every POLL_PERIOD, starting at a random phase.
+
+        POLL_DISTR 'periodic' (default) is a fixed timer per node, as in the Meshtastic
+        firmware; the nodes were switched on at different times, so their phases are
+        independent (uniform in [0, POLL_PERIOD)). 'exponential' draws exponential
+        intervals with the same mean (Poisson polling), as in the analytical model.
+        """
+        if not self.contention:
+            raise ValueError('POLL_PERIOD requires CHANNEL_CONTENTION')
+        period = float(self.poll_period)
+        self.poll_distr = getattr(self.cfg, 'POLL_DISTR', 'periodic')
+        service = getattr(self.cfg, 'POLL_SERVICE_TIME', None)
+        if service is None:
+            # Same channel demand as a data message: mean hops to the gateway x HOP_TIME.
+            hops = [self.gateway.getProximity().get(room) for room in self.origins]
+            hops = [h for h in hops if h is not None]
+            service = float(self.cfg.HOP_TIME) * (sum(hops) / len(hops))
+        self.poll_service_time = float(service)
+        seed = getattr(self.cfg, 'RANDOM_SEED', None)
+        self._poll_rng = np.random.default_rng(None if seed is None else np.random.SeedSequence([int(seed), 3]))
+        self.pollers = list(self.origins)
+        for k in range(len(self.pollers)):
+            self.clock.scheduleAt(f'm2o-poll-{k}', float(self._poll_rng.uniform(0.0, period)))
+
+    def _poll_interval(self) -> float:
+        if self.poll_distr == 'exponential':
+            return float(self._poll_rng.exponential(float(self.poll_period)))
+        return float(self.poll_period)
+
+    def _poll(self, k: int, now: float):
+        self.clock.scheduleAt(f'm2o-poll-{k}', now + self._poll_interval())
+        self.polls_sent += 1
+        poll = Poll(self._poll_seq, now)
+        self._poll_seq += 1
+        if self.channel_holder is None:
+            self._grant_channel(poll, now, now)
+        else:
+            self.channel_queue.append((poll, now))
+            self.max_channel_queue = max(self.max_channel_queue, len(self.channel_queue))
+
+    def _end_poll(self, seq: int, now: float):
+        poll = self._polls_in_service.pop(seq, None)
+        if poll is None or self.channel_holder is not poll:
+            return
+        self.channel_busy_time += now - self.channel_since
+        self.channel_holder = None
+        self._add(self.poll_residences, now - poll.requested_at)
+        if self.channel_queue:
+            nxt, requested_at = self.channel_queue.popleft()
+            self._grant_channel(nxt, requested_at, now)
+
+    def poll_metrics(self) -> Dict[str, float]:
+        mean = lambda acc: acc[1] / acc[0] if acc[0] else None
+        return {
+            'polls_sent': self.polls_sent,
+            'poll_service_time_s': self.poll_service_time,
+            'avg_poll_wait_s': mean(self.poll_waits),
+            'avg_poll_residence_s': mean(self.poll_residences),
+            'polls_waiting_at_end': sum(1 for job, _ in self.channel_queue if isinstance(job, Poll)),
+        }
 
     def release_channel(self, bot, now: float):
         if self.channel_holder is not bot:
@@ -704,6 +791,12 @@ class ManyToOne:
         kind, rid = event.split('-')[1], int(event.split('-')[2])
         if kind == 'up':
             self._finish_uplink(rid, now)
+            return None
+        if kind == 'poll':
+            self._poll(rid, now)
+            return None
+        if kind == 'pollend':
+            self._end_poll(rid, now)
             return None
         if kind == 'wopen':
             self._open_window(rid, now)

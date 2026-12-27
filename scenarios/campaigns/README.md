@@ -20,3 +20,12 @@ Results go to `campaigns/output/<name>/`: `runs.csv` (one row per run, with its 
 Repetition `r` uses seed `base_seed + r` in every point, so the mechanisms face the same arrivals and the same failed nodes. Late fractions (`m2o_late_fraction_15min`, `30min`, `60min`, `360min`) count only messages created at least one deadline before the end; unreachable, dropped and undelivered messages count as late.
 
 Transient relay failures: `FAIL_PROB` is 0.15 per hop in the main campaigns, with 0.05 and 0.30 in the sensitivity campaign. No study measures transient LoRa relay failures in disasters directly; the values are derived from field packet delivery ratios of LoRa mesh networks (92 % for Meshtastic in Zurich, 75 % for an urban ESP32 mesh, spread over 1.8 hops) and from cell sites out of service in disasters (17 % peak in Florida after Hurricane Ian, mostly power and backhaul; 38 % in DeSoto County; 47 % of base stations in Coquimbo, July 2026). `RECOVERY_TIME` (600 s), `COMM_FAIL_PROB` (0.1) and `COMP_TIME` (0.03 s) come from the COORDINATE 2.0 reference configuration (`scripts/leonardo/fault_reference.json`).
+
+## H3 (P8): periodic polling
+
+| File | Purpose |
+|---|---|
+| `h3_polling.json` | Polling period 5 to 900 s for 30 and 60 nodes (same density; `reference_mesh_60.json` covers 14.142 x 14.142 km), SD, 36 satellites, 200 messages/day, 10 repetitions of 1 day. |
+| `h3_polling_control.json` | Periodic versus Poisson polling at 18, 30 and 60 s. |
+
+Each surviving node polls every `POLL_PERIOD` seconds with a fixed timer, as the Meshtastic firmware schedules its periodic broadcasts; the nodes were switched on at different times, so each timer starts at an independent random phase. The sum of many such independent periodic streams behaves almost like Poisson arrivals, which is why the analytical model can use a Poisson flow; the control campaign checks that difference. Each poll holds the mesh channel as long as a data message (mean hops to the gateway x `HOP_TIME`; 0.5917 s with 30 nodes and 0.8491 s with 60). Saturated runs grow a queue of up to a million polls per day, so these campaigns simulate one day.

@@ -146,6 +146,10 @@ def _build_cfg(config_path: str) -> Cfg:
     d.setdefault('DEADLINES', [900, 1800, 3600, 21600])
     # P7: Meshtastic hop limit (3 by default in the firmware, 7 at most); None = no limit.
     d.setdefault('HOP_LIMIT', None)
+    # P8 (H3): periodic polling on the mesh channel (None = off).
+    d.setdefault('POLL_PERIOD', None)
+    d.setdefault('POLL_DISTR', 'periodic')
+    d.setdefault('POLL_SERVICE_TIME', None)
     # Validation against JMVA: seconds discarded before measuring station statistics.
     d.setdefault('STATS_WARMUP', 0.0)
     d.setdefault('MALICIOUS_FAKE_FAILURES', True)
@@ -622,6 +626,14 @@ def _run(config_path, collect_tasks):
             raise ValueError('GATEWAY_BUFFER_CAPACITY requires LINK_TIMES')
         if int(capacity) != capacity or capacity < 1:
             raise ValueError('GATEWAY_BUFFER_CAPACITY must be a positive integer')
+    poll_period = getattr(cfg, 'POLL_PERIOD', None)
+    if poll_period is not None:
+        if not bool(getattr(cfg, 'CHANNEL_CONTENTION', False)):
+            raise ValueError('POLL_PERIOD requires CHANNEL_CONTENTION')
+        if not isfinite(float(poll_period)) or float(poll_period) <= 0:
+            raise ValueError('POLL_PERIOD must be a positive number of seconds')
+        if getattr(cfg, 'POLL_DISTR', 'periodic') not in ('periodic', 'exponential'):
+            raise ValueError("POLL_DISTR must be 'periodic' or 'exponential'")
     hop_limit = getattr(cfg, 'HOP_LIMIT', None)
     if hop_limit is not None:
         if not many_to_one:
@@ -1497,6 +1509,10 @@ def _run(config_path, collect_tasks):
         if m2o.contention:
             for key, value in m2o.channel_metrics(clock.getTime()).items():
                 metrics[f'm2o_{key}'] = value
+            if m2o.poll_period is not None:
+                # P8: polling load and channel residence of the polling messages.
+                for key, value in m2o.poll_metrics().items():
+                    metrics[f'm2o_{key}'] = value
             # Validation against JMVA: per-station statistics after STATS_WARMUP.
             for key, value in m2o.net.metrics(clock.getTime()).items():
                 metrics[f'm2o_{key}'] = value

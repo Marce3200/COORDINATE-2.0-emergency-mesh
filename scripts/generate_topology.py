@@ -10,8 +10,15 @@ count to the gateway and mean degree are closest to the thesis values (1.8 hops,
 5.9 neighbours). With the defaults it selects seed 15463: 1.80 hops, 6.2
 neighbours, at most 3 hops.
 
+The 60-node network of H3 keeps the density (0.3 nodes/km2) in a 14.142 km square;
+its hop target, 2.49, follows the same rule as the thesis (mean distance to the
+centre x 1.15 tortuosity / 2.5 km). With --tries 40000 it selects seed 15359:
+2.58 hops, 6.37 neighbours, at most 4 hops.
+
 Usage (from the repository root):
     python scripts/generate_topology.py
+    python scripts/generate_topology.py --nodes 60 --side 14.142 --target-hops 2.49 --tries 40000 \
+        --out scenarios/topologies/reference_mesh_60.json
     python scripts/generate_topology.py --seed 15463   # rebuild one draw only
 """
 import argparse

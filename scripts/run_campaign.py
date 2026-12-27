@@ -9,6 +9,8 @@ Usage (from the repository root):
     python scripts/run_campaign.py scenarios/campaigns/h1_h4.json --workers 14
     python scripts/run_campaign.py scenarios/campaigns/h5_buffer.json --workers 14
     python scripts/run_campaign.py scenarios/campaigns/fail_prob_sensitivity.json --workers 14
+    python scripts/run_campaign.py scenarios/campaigns/h3_polling.json --workers 14
+    python scripts/run_campaign.py scenarios/campaigns/h3_polling_control.json --workers 14
     python scripts/run_campaign.py scenarios/campaigns/h1_h4.json --dry-run
 
 The same seed is used for repetition r in every point (common random numbers), so
@@ -45,6 +47,8 @@ RUN_METRICS = [
     'm2o_messages_dropped', 'm2o_drop_fraction',
     'm2o_channel_utilization', 'm2o_avg_channel_wait_s', 'm2o_max_channel_queue',
     'm2o_windows_used', 'm2o_ce_requests_deferred',
+    'm2o_polls_sent', 'm2o_poll_service_time_s', 'm2o_avg_poll_wait_s', 'm2o_avg_poll_residence_s',
+    'm2o_polls_waiting_at_end',
 ]
 
 # Student t quantile (0.975) for the 95 % half-width; normal value beyond 30 df.
@@ -99,7 +103,10 @@ def build_config(spec, point, seed, directory):
     """Translate one campaign point into a COORDINATE 2.0 configuration."""
     # The validation tree (6 relays, 24 leaves) has a single route per node, so a failed
     # relay cannot be bypassed; the campaign uses the geometric mesh of the spec instead.
-    if spec.get('topology'):
+    if 'nodes' in point:
+        # P8: one topology per network size (spec['topologies'] maps size -> file).
+        topology = json.loads((ROOT / spec['topologies'][str(point['nodes'])]).read_text(encoding='utf-8'))
+    elif spec.get('topology'):
         topology = json.loads((ROOT / spec['topology']).read_text(encoding='utf-8'))
     else:
         topology = reference_topology()
@@ -125,6 +132,10 @@ def build_config(spec, point, seed, directory):
     satellites = point.get('satellites')
     if satellites is not None:
         cfg['CONTACT_WINDOWS'] = str(ROOT / spec['contact_plan'].format(satellites=satellites))
+    if 'poll_period' in point:
+        cfg['POLL_PERIOD'] = float(point['poll_period'])
+    if 'poll_distr' in point:
+        cfg['POLL_DISTR'] = point['poll_distr']
     if 'fail_prob' in point:
         cfg['FAIL_PROB'] = float(point['fail_prob'])
     if 'buffer_capacity' in point:
