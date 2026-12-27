@@ -135,6 +135,8 @@ def _build_cfg(config_path: str) -> Cfg:
     d.setdefault('UPLINK_SERVICE_TIME', 2.302)
     d.setdefault('DOWNLINK_TIME', 0.0208)
     d.setdefault('LINK_DISTR', 'deterministic')
+    # P4 (E4, channel contention, minimal version): requires LINK_TIMES.
+    d.setdefault('CHANNEL_CONTENTION', False)
     d.setdefault('MALICIOUS_FAKE_FAILURES', True)
     d.setdefault('FIND_ROUTE_STRATEGY', 'breadth')
     d.setdefault('INITIAL_ARCHITECTURE', 'semi-decentralized')
@@ -599,6 +601,8 @@ def _run(config_path, collect_tasks):
             value = float(getattr(cfg, name))
             if not isfinite(value) or value < 0:
                 raise ValueError(f'{name} must be finite and nonnegative')
+    if bool(getattr(cfg, 'CHANNEL_CONTENTION', False)) and not bool(getattr(cfg, 'LINK_TIMES', False)):
+        raise ValueError('CHANNEL_CONTENTION requires LINK_TIMES')
     arrival_targets = targets if targets is not None else [i for i in range(len(topo)) if i != cfg.SOURCE]
     transitions = _phase_transitions(cfg, vars(cfg).pop('PHASES', None))
     phased_arrivals = _PhasedArrivals(cfg, transitions, seed) if transitions else None
@@ -1445,6 +1449,9 @@ def _run(config_path, collect_tasks):
         metrics['m2o_failed_node_ids'] = m2o.failed_node_ids()
         if m2o.link_times:
             for key, value in m2o.link_metrics().items():
+                metrics[f'm2o_{key}'] = value
+        if m2o.contention:
+            for key, value in m2o.channel_metrics(clock.getTime()).items():
                 metrics[f'm2o_{key}'] = value
     result = RunResult(logfile, wall_time, event_count, metrics, tasks)
     write_summary(result)

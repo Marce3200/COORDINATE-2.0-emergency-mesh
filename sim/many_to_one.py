@@ -29,6 +29,13 @@
 #     the product-form queueing network (JMVA), 'deterministic' for the
 #     campaign, since LoRa airtime is fixed for a given packet size.
 #
+# Work package P4 (E4, channel contention, minimal version) adds, with
+# CHANNEL_CONTENTION enabled (requires LINK_TIMES):
+#   * the whole mesh shares one channel, modelled as a single FCFS server:
+#     every hop waits for the channel and holds it for HOP_TIME;
+#   * the sender's first transmission (EMIT_TIME) stays a delay, as in the
+#     queueing model (sender = delay centre, mesh channel = queue).
+#
 # The coordination mechanism decides how fast the re-forwarding starts:
 #   * CE  (centralized-*):      request to the coordinator, decision, command;
 #   * SD  (semi-decentralized): request to a neighbour within SD_COORDINATION_HOPS;
@@ -101,6 +108,14 @@ class ManyToOne:
         self.mesh_times: List[float] = []
         self.gateway_times: List[float] = []
         self.max_uplink_queue = 0
+        # P4: shared mesh channel (single server, FCFS).
+        self.contention = bool(getattr(cfg, 'CHANNEL_CONTENTION', False))
+        self.channel_holder = None
+        self.channel_since = 0.0
+        self.channel_queue = deque()
+        self.channel_busy_time = 0.0
+        self.channel_waits: List[float] = []
+        self.max_channel_queue = 0
         self.stats = {
             'failed_nodes': len(self.failed_nodes),
             'isolated_nodes': len(self.isolated),
@@ -248,6 +263,48 @@ class ManyToOne:
             self.clock.removeEvent(f'm2o-down-{idx}')
         self.gateway_arrival.pop(idx, None)
 
+    # ------------------------------------------------------------------ P4: shared channel
+    def request_channel(self, bot, now: float):
+        if self.channel_holder is None:
+            self._grant_channel(bot, now, now)
+        else:
+            self.channel_queue.append((bot, now))
+            self.max_channel_queue = max(self.max_channel_queue, len(self.channel_queue))
+
+    def _grant_channel(self, bot, requested_at: float, now: float):
+        self.channel_holder = bot
+        self.channel_since = now
+        self.channel_waits.append(now - requested_at)
+        self.clock.scheduleEvent(f'move-{bot.getIdx()}', [self.cfg.HOP_TIME], ['_'], [self.cfg.LINK_DISTR])
+
+    def release_channel(self, bot, now: float):
+        if self.channel_holder is not bot:
+            return
+        self.channel_busy_time += now - self.channel_since
+        self.channel_holder = None
+        if self.channel_queue:
+            nxt, requested_at = self.channel_queue.popleft()
+            self._grant_channel(nxt, requested_at, now)
+
+    def channel_forget(self, bot, now: float):
+        if self.channel_holder is bot:
+            self.release_channel(bot, now)
+            return
+        for entry in list(self.channel_queue):
+            if entry[0] is bot:
+                self.channel_queue.remove(entry)
+
+    def channel_metrics(self, end_time: float) -> Dict[str, float]:
+        busy = self.channel_busy_time
+        if self.channel_holder is not None:
+            busy += end_time - self.channel_since
+        mean = lambda xs: sum(xs) / len(xs) if xs else None
+        return {
+            'channel_utilization': busy / end_time if end_time > 0 else 0.0,
+            'avg_channel_wait_s': mean(self.channel_waits),
+            'max_channel_queue': self.max_channel_queue,
+        }
+
     def link_metrics(self) -> Dict[str, float]:
         mean = lambda xs: sum(xs) / len(xs) if xs else None
         return {
@@ -335,6 +392,12 @@ class ManyToOne:
         kind, rid = event.split('-')[1], int(event.split('-')[2])
         if kind == 'up':
             self._finish_uplink(rid, now)
+            return None
+        if kind == 'emit':
+            # P4: the sender finished its transmission; the first hop needs the channel.
+            bot = self.bots[rid]
+            if not bot.retired:
+                self.request_channel(bot, now)
             return None
         if kind == 'down':
             return self._finish_downlink(rid, now)

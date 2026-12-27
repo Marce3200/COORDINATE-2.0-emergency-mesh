@@ -473,7 +473,13 @@ class Robot:
         #     [self.cfg.LOAD_TRACE, self.cfg.MOVEMENT_TRACE, self.cfg.DROP_TRACE],
         #     [self.cfg.LOAD_DISTR, self.cfg.MOVEMENT_DISTR, self.cfg.DROP_DISTR],
         # )
-        if getattr(self.cfg, 'LINK_TIMES', False):
+        if getattr(self.cfg, 'CHANNEL_CONTENTION', False):
+            # P4: the sender transmits (EMIT_TIME, a delay), then the first hop
+            # waits for the shared mesh channel.
+            self.space.clock.scheduleEvent(
+                f'm2o-emit-{self.getIdx()}', [self.cfg.EMIT_TIME], ['_'], [self.cfg.LINK_DISTR],
+            )
+        elif getattr(self.cfg, 'LINK_TIMES', False):
             # P3: the sender transmits (EMIT_TIME), then the first hop (HOP_TIME).
             distr = self.cfg.LINK_DISTR
             self.space.clock.scheduleEvent(
@@ -491,6 +497,10 @@ class Robot:
     def m2oRetire(self):
         """Remove this forwarding process from the simulation."""
         self.space.clock.removeEvent(f'move-{self.getIdx()}')
+        self.space.clock.removeEvent(f'm2o-emit-{self.getIdx()}')
+        if getattr(self.cfg, 'CHANNEL_CONTENTION', False):
+            # P4: leave the channel queue, or free the channel if holding it.
+            self.space.m2o.channel_forget(self, self.space.clock.getTime())
         self.unsetItem()
         self.optRoute = []
         self.retired = True
@@ -508,6 +518,9 @@ class Robot:
         nextRoom = self.optRoute.pop(0)
         self.setLocation(nextRoom)
         if self.cfg.LOG_MOVE: self._log(simTime, 'move')
+        if getattr(self.cfg, 'CHANNEL_CONTENTION', False):
+            # P4: the hop transmission ended; the shared channel is free again.
+            self.space.m2o.release_channel(self, simTime)
         # A relay can fail after receiving the message. The gateway is not
         # treated as a relay here; its availability is modelled separately.
         if nextRoom != self.destination and np.random.uniform() < self.cfg.FAIL_PROB:
@@ -523,7 +536,10 @@ class Robot:
         if nextRoom == self.destination:
             return self._m2oDeliver(simTime)
         # self.space.clock.scheduleEvent(f'move-{self.getIdx()}', [self.cfg.MOVEMENT_TIME], [self.cfg.MOVEMENT_TRACE], [self.cfg.MOVEMENT_DISTR])
-        if getattr(self.cfg, 'LINK_TIMES', False):
+        if getattr(self.cfg, 'CHANNEL_CONTENTION', False):
+            # P4: the next hop waits for the shared mesh channel.
+            self.space.m2o.request_channel(self, simTime)
+        elif getattr(self.cfg, 'LINK_TIMES', False):
             # P3: one LoRa mesh hop.
             self.space.clock.scheduleEvent(f'move-{self.getIdx()}', [self.cfg.HOP_TIME], ['_'], [self.cfg.LINK_DISTR])
         else:
