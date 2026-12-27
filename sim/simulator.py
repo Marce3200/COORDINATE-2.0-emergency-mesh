@@ -150,6 +150,10 @@ def _build_cfg(config_path: str) -> Cfg:
     d.setdefault('POLL_PERIOD', None)
     d.setdefault('POLL_DISTR', 'periodic')
     d.setdefault('POLL_SERVICE_TIME', None)
+    # P9 (H4): link cuts on the uplink (0 = none), how they happen and the checkpoint interval.
+    d.setdefault('CUT_PROB', 0.0)
+    d.setdefault('CUT_MODE', 'message')
+    d.setdefault('ACK_EVERY', 1)
     # Validation against JMVA: seconds discarded before measuring station statistics.
     d.setdefault('STATS_WARMUP', 0.0)
     d.setdefault('MALICIOUS_FAKE_FAILURES', True)
@@ -634,6 +638,18 @@ def _run(config_path, collect_tasks):
             raise ValueError('POLL_PERIOD must be a positive number of seconds')
         if getattr(cfg, 'POLL_DISTR', 'periodic') not in ('periodic', 'exponential'):
             raise ValueError("POLL_DISTR must be 'periodic' or 'exponential'")
+    cut_prob = float(getattr(cfg, 'CUT_PROB', 0.0))
+    if not 0.0 <= cut_prob < 1.0:
+        raise ValueError('CUT_PROB must be in [0, 1)')
+    if getattr(cfg, 'CUT_MODE', 'message') not in ('message', 'window'):
+        raise ValueError("CUT_MODE must be 'message' or 'window'")
+    ack_every = getattr(cfg, 'ACK_EVERY', 1)
+    if int(ack_every) != ack_every or ack_every < 0:
+        raise ValueError('ACK_EVERY must be a nonnegative integer (0 = end of the window)')
+    if cut_prob > 0 and not bool(getattr(cfg, 'LINK_TIMES', False)):
+        raise ValueError('CUT_PROB requires LINK_TIMES')
+    if (getattr(cfg, 'CUT_MODE', 'message') == 'window' or ack_every != 1) and not getattr(cfg, 'CONTACT_WINDOWS', None):
+        raise ValueError("CUT_MODE 'window' and ACK_EVERY other than 1 require CONTACT_WINDOWS")
     hop_limit = getattr(cfg, 'HOP_LIMIT', None)
     if hop_limit is not None:
         if not many_to_one:
@@ -1502,6 +1518,9 @@ def _run(config_path, collect_tasks):
             metrics[f'm2o_{key}'] = value
         if m2o.link_times:
             for key, value in m2o.link_metrics().items():
+                metrics[f'm2o_{key}'] = value
+            # P9: link cuts and retransmissions.
+            for key, value in m2o.cut_metrics().items():
                 metrics[f'm2o_{key}'] = value
             # P6: gateway buffer occupancy, blocking and drops.
             for key, value in m2o.buffer_metrics(clock.getTime()).items():

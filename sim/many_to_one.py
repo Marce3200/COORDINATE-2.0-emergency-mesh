@@ -175,6 +175,14 @@ class ManyToOne:
         self._polls_in_service: Dict[int, 'Poll'] = {}
         if self.poll_period is not None:
             self._start_polling()
+        # P9 (H4, Where Was I?): link cuts on the uplink and loss of transmission state.
+        self.cut_prob = float(getattr(cfg, 'CUT_PROB', 0.0))
+        self.cut_mode = getattr(cfg, 'CUT_MODE', 'message')
+        self.ack_every = int(getattr(cfg, 'ACK_EVERY', 1))
+        self.unacked: List = []
+        self.cut_stats = {'link_cuts': 0, 'retransmissions': 0, 'window_time_lost_s': 0.0}
+        seed = getattr(cfg, 'RANDOM_SEED', None)
+        self._cut_rng = np.random.default_rng(None if seed is None else np.random.SeedSequence([int(seed), 4]))
         # Validation against JMVA: station statistics after STATS_WARMUP (needs P4).
         self.net = None
         if self.contention:
@@ -350,7 +358,9 @@ class ManyToOne:
     # ------------------------------------------------------------------ P6: gateway buffer
     def buffer_occupancy(self) -> int:
         """Messages stored at the gateway: waiting for the uplink or being transmitted."""
-        return len(self.uplink_queue) + (1 if self.uplink_busy is not None else 0)
+        # return len(self.uplink_queue) + (1 if self.uplink_busy is not None else 0)
+        # P9: sent but unacknowledged messages stay stored until the checkpoint.
+        return len(self.uplink_queue) + (1 if self.uplink_busy is not None else 0) + len(self.unacked)
 
     def _track_occupancy(self, now: float):
         """Accumulate the time-weighted occupancy up to now (call before every change)."""
@@ -470,6 +480,9 @@ class ManyToOne:
         self.window_stats['windows_used'] += 1
         self.clock.scheduleAt(f'm2o-wclose-{k}', end)
         self._next_window = k + 1
+        if self.cut_mode == 'window' and self.cut_prob > 0 and self._cut_rng.uniform() < self.cut_prob:
+            # P9: this contact suffers a cut at a uniform time inside the window.
+            self.clock.scheduleAt(f'm2o-cut-{k}', float(self._cut_rng.uniform(start, end)))
         # CE requests raised while no satellite was visible leave now.
         waiting, self.ce_waiting = self.ce_waiting, []
         for rid in waiting:
@@ -478,6 +491,10 @@ class ManyToOne:
         self._start_uplink(now)
 
     def _close_window(self, k: int, now: float):
+        # P9: the last message of an uncut contact is a checkpoint; pending ones are confirmed.
+        if self.window_open and self.unacked:
+            self._acknowledge(self.unacked, now)
+            self.unacked = []
         self.window_open = False
         self._schedule_next_window()
 
@@ -495,17 +512,67 @@ class ManyToOne:
         item = self.uplink_busy[1]
         self._track_occupancy(now)
         self.uplink_busy = None
-        if self.net is not None:
-            # arrival = self.gateway_arrival[item.getIdx()]
-            arrival = self.buffer_entry[item.getIdx()]
-            self.net['uplink'].depart(now)
-            self.net['uplink'].add_residence(now - arrival, arrival)
-            self.net['downlink'].arrive(now)
-            item._uplink_done = now
-        self.in_downlink[item.getIdx()] = item
-        self.clock.scheduleEvent(f'm2o-down-{item.getIdx()}', [self.cfg.DOWNLINK_TIME], ['_'], [self.cfg.LINK_DISTR])
+        if (self.cut_mode == 'message' and self.cut_prob > 0 and not getattr(item, '_cut_done', False)
+                and self._cut_rng.uniform() < self.cut_prob):
+            # P9, CUT_MODE 'message': the transmission was cut; the gateway lost its state and
+            # sends the whole message once more (one extra visit, demand x (1 + CUT_PROB)).
+            item._cut_done = True
+            self.cut_stats['link_cuts'] += 1
+            self.cut_stats['retransmissions'] += 1
+            self.uplink_queue.appendleft(item)
+            self._start_uplink(now)
+            return
+        if self.ack_every == 1:
+            self._acknowledge([item], now)
+        else:
+            # P9: the satellite confirms every ACK_EVERY messages (0 = at the end of the window).
+            self.unacked.append(item)
+            if self.ack_every > 0 and len(self.unacked) >= self.ack_every:
+                self._acknowledge(self.unacked, now)
+                self.unacked = []
         self._admit_blocked(now)
         self._start_uplink(now)
+
+    def _acknowledge(self, items, now: float):
+        """Confirmed messages leave the gateway and go down to the ground station."""
+        self._track_occupancy(now)
+        for item in items:
+            if self.net is not None:
+                # arrival = self.gateway_arrival[item.getIdx()]
+                arrival = self.buffer_entry[item.getIdx()]
+                self.net['uplink'].depart(now)
+                self.net['uplink'].add_residence(now - arrival, arrival)
+                self.net['downlink'].arrive(now)
+                item._uplink_done = now
+            self.in_downlink[item.getIdx()] = item
+            self.clock.scheduleEvent(f'm2o-down-{item.getIdx()}', [self.cfg.DOWNLINK_TIME], ['_'], [self.cfg.LINK_DISTR])
+
+    def _cut_window(self, k: int, now: float):
+        """P9, CUT_MODE 'window': the link is cut and the contact ends early.
+
+        The message being sent and every unacknowledged message are retransmitted in a
+        later window, in their original order (the gateway does not know where it was).
+        """
+        if not self.window_open or self._next_window != k + 1:
+            return
+        self._track_occupancy(now)
+        lost = list(self.unacked)
+        self.unacked = []
+        if self.uplink_busy is not None:
+            seq, item = self.uplink_busy
+            self.clock.removeEvent(f'm2o-up-{seq}')
+            self.uplink_busy = None
+            lost.append(item)
+        for item in reversed(lost):
+            self.uplink_queue.appendleft(item)
+        self.cut_stats['link_cuts'] += 1
+        self.cut_stats['retransmissions'] += len(lost)
+        self.cut_stats['window_time_lost_s'] += max(0.0, self.window_end - now)
+        self.window_open = False
+        self.window_end = now
+
+    def cut_metrics(self) -> Dict[str, float]:
+        return {**self.cut_stats, 'cut_prob': self.cut_prob, 'cut_mode': self.cut_mode, 'ack_every': self.ack_every}
 
     def _finish_downlink(self, idx: int, now: float):
         item = self.in_downlink.pop(idx, None)
@@ -531,7 +598,11 @@ class ManyToOne:
         idx = item.getIdx()
         now = self.clock.getTime()
         blocked = [entry for entry in self.blocked if entry[0] is item]
-        if blocked:
+        if item in self.unacked:
+            # P9: sent but not yet confirmed.
+            self._track_occupancy(now)
+            self.unacked.remove(item)
+        elif blocked:
             # P6: the message expired while held at the last relay.
             self.blocked.remove(blocked[0])
         elif item in self.uplink_queue:
@@ -791,6 +862,9 @@ class ManyToOne:
         kind, rid = event.split('-')[1], int(event.split('-')[2])
         if kind == 'up':
             self._finish_uplink(rid, now)
+            return None
+        if kind == 'cut':
+            self._cut_window(rid, now)
             return None
         if kind == 'poll':
             self._poll(rid, now)

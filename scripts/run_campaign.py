@@ -11,6 +11,8 @@ Usage (from the repository root):
     python scripts/run_campaign.py scenarios/campaigns/fail_prob_sensitivity.json --workers 14
     python scripts/run_campaign.py scenarios/campaigns/h3_polling.json --workers 14
     python scripts/run_campaign.py scenarios/campaigns/h3_polling_control.json --workers 14
+    python scripts/run_campaign.py scenarios/campaigns/h4_validation.json --workers 14
+    python scripts/run_campaign.py scenarios/campaigns/h4_cuts.json --workers 14
     python scripts/run_campaign.py scenarios/campaigns/h1_h4.json --dry-run
 
 The same seed is used for repetition r in every point (common random numbers), so
@@ -49,7 +51,17 @@ RUN_METRICS = [
     'm2o_windows_used', 'm2o_ce_requests_deferred',
     'm2o_polls_sent', 'm2o_poll_service_time_s', 'm2o_avg_poll_wait_s', 'm2o_avg_poll_residence_s',
     'm2o_polls_waiting_at_end',
+    'm2o_link_cuts', 'm2o_retransmissions', 'm2o_window_time_lost_s',
+    'm2o_station_uplink_utilization', 'm2o_station_uplink_residence_s', 'm2o_station_uplink_number',
 ]
+
+# P9: link-cut schemes of the H4 campaign (CUT_MODE, ACK_EVERY; 0 = end of the window).
+CUT_SCHEMES = {
+    'message': ('message', 1),
+    'window_ack1': ('window', 1),
+    'window_ack10': ('window', 10),
+    'window_ackend': ('window', 0),
+}
 
 # Student t quantile (0.975) for the 95 % half-width; normal value beyond 30 df.
 T975 = {1: 12.706, 2: 4.303, 3: 3.182, 4: 2.776, 5: 2.571, 6: 2.447, 7: 2.365, 8: 2.306, 9: 2.262,
@@ -136,6 +148,10 @@ def build_config(spec, point, seed, directory):
         cfg['POLL_PERIOD'] = float(point['poll_period'])
     if 'poll_distr' in point:
         cfg['POLL_DISTR'] = point['poll_distr']
+    if 'cut_prob' in point:
+        cfg['CUT_PROB'] = float(point['cut_prob'])
+    if 'cut_scheme' in point:
+        cfg['CUT_MODE'], cfg['ACK_EVERY'] = CUT_SCHEMES[point['cut_scheme']]
     if 'fail_prob' in point:
         cfg['FAIL_PROB'] = float(point['fail_prob'])
     if 'buffer_capacity' in point:

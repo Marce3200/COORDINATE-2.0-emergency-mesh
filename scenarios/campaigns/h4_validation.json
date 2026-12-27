@@ -1,0 +1,65 @@
+{
+  "name": "h4_validation",
+  "description": "H4 validation against Table 31: continuous uplink at the effective 4-satellite demand (40.53 s, exponential), Poisson disaster load (1600/day), cuts per message with one retransmission, no relay failures, 10 warm-up days, 200 days.",
+  "repetitions": 10,
+  "days": 200,
+  "base_seed": 1000,
+  "contact_plan": "scenarios/contact_windows/contact_plan_{satellites}sat_30d.csv",
+  "topology": "scenarios/topologies/reference_mesh_30.json",
+  "fixed": {
+    "ITEM_SPAWNING_DISTR": "exponential",
+    "LINK_DISTR": "exponential",
+    "EMIT_TIME": 0.3287,
+    "HOP_TIME": 0.3287,
+    "UPLINK_SERVICE_TIME": 40.53,
+    "DOWNLINK_TIME": 0.0208,
+    "CHANNEL_CONTENTION": true,
+    "FAIL_PROB": 0.0,
+    "COMM_FAIL_PROB": 0.1,
+    "RECOVERY_TIME": 600,
+    "COMP_TIME": 0.03,
+    "DEADLINES": [
+      900,
+      1800,
+      3600,
+      21600
+    ],
+    "HOP_LIMIT": 7,
+    "STATS_WARMUP": 864000
+  },
+  "mechanisms": {
+    "CE": {
+      "ARCHITECTURE": "centralized-impprox",
+      "COMM_TIME": 2.302
+    },
+    "SD": {
+      "ARCHITECTURE": "semi-decentralized",
+      "COMM_TIME": 0.3287
+    },
+    "FD": {
+      "ARCHITECTURE": "decentralized",
+      "COMM_TIME": 0.3287
+    }
+  },
+  "factors": {
+    "mechanism": [
+      "SD"
+    ],
+    "messages_per_day": [
+      1600
+    ],
+    "failed_fraction": [
+      0.0
+    ],
+    "cut_scheme": [
+      "message"
+    ],
+    "cut_prob": [
+      0.0,
+      0.1,
+      0.2,
+      0.3,
+      0.4
+    ]
+  }
+}
