@@ -152,10 +152,13 @@ class Room:
 
 
 class Item:
-    def __init__(self, cfg: Cfg, logfile: str, idx: int, space: 'Space', simTime: float, imp=-1, target: Optional[Room]=None, *, rng=None):
+    # def __init__(self, cfg: Cfg, logfile: str, idx: int, space: 'Space', simTime: float, imp=-1, target: Optional[Room]=None, *, rng=None):
+    def __init__(self, cfg: Cfg, logfile: str, idx: int, space: 'Space', simTime: float, imp=-1, target: Optional[Room]=None, *, rng=None, origin: Optional[Room]=None):
         self.cfg = cfg
         self.idx = idx
-        self.position = space.getSource()
+        # self.position = space.getSource()
+        # P1 (MANY_TO_ONE): an item may originate at any room, not only SOURCE.
+        self.position = origin if origin is not None else space.getSource()
         self.target = target if target is not None else random.choice([r for r in space.getRooms() if r != space.getSource()])
         self.importance = self._randImportance(cfg.IMPORTANCE_PROBABILITIES, rng=rng) if imp == -1 else imp
         self.uber = None
@@ -215,6 +218,8 @@ class Robot:
         self._fd_patrol_cursor = idx
         self._fd_recovery_item: Optional[Item] = None
         self.logfile = logfile
+        # P1 (MANY_TO_ONE): one robot per message, retired after delivery.
+        self.retired = False
 
     # helpers
     def getIdx(self): return self.idx
@@ -404,6 +409,8 @@ class Robot:
         return len(impItems) > 0
 
     def move(self, simTime):
+        if getattr(self.cfg, 'MANY_TO_ONE', False):
+            return self._m2oMove(simTime)
         delivered_item = None
         if len(self.optRoute) == 0:
             if self.isHealthy() and self.item is not None and self.position == self.item.getTarget():
@@ -448,6 +455,68 @@ class Robot:
             # rescue request.  A malicious agent still attempts the request.
             self._fakeFailure(nextRoom, simTime)
         return delivered_item
+
+    # ------------------------------------------------------------------
+    # P1 (MANY_TO_ONE): forwarding process for a single message.
+    # ------------------------------------------------------------------
+    def m2oLoad(self, item: Item, route: List[Room], simTime):
+        """Load item and start forwarding it along route to the gateway."""
+        self.setItem(item)
+        self.destination = item.getTarget()
+        self.space.switchItem(item)
+        self.optRoute = list(route)
+        if self.cfg.LOG_LOAD:
+            self._log(simTime, 'startLoading')
+        self.space.clock.scheduleEvent(
+            f'move-{self.getIdx()}',
+            [self.cfg.LOAD_TIME, self.cfg.MOVEMENT_TIME, self.cfg.DROP_TIME],
+            [self.cfg.LOAD_TRACE, self.cfg.MOVEMENT_TRACE, self.cfg.DROP_TRACE],
+            [self.cfg.LOAD_DISTR, self.cfg.MOVEMENT_DISTR, self.cfg.DROP_DISTR],
+        )
+
+    def m2oRetire(self):
+        """Remove this forwarding process from the simulation."""
+        self.space.clock.removeEvent(f'move-{self.getIdx()}')
+        self.unsetItem()
+        self.optRoute = []
+        self.retired = True
+        self.space.robotPositionDict.pop(self, None)
+
+    def _m2oMove(self, simTime):
+        """One hop of a single-message forwarding process."""
+        if self.retired or self.item is None:
+            return None
+        if not self.optRoute:
+            if self.position == self.item.getTarget():
+                return self._m2oDeliver(simTime)
+            print(f'[ERROR] Robot {self.getIdx()} stuck in Room {self.position.getIdx()}'); sys.exit(-1)
+        previousRoom = self.position
+        nextRoom = self.optRoute.pop(0)
+        self.setLocation(nextRoom)
+        if self.cfg.LOG_MOVE: self._log(simTime, 'move')
+        # A relay can fail after receiving the message. The gateway is not
+        # treated as a relay here; its availability is modelled separately.
+        if nextRoom != self.destination and np.random.uniform() < self.cfg.FAIL_PROB:
+            self.healthy = False
+            if self.cfg.LOG_FAIL: self._log(simTime, 'fail')
+            item = self.item
+            # The previous node received no acknowledgement and still holds a copy.
+            item.setLocation(previousRoom)
+            self.space.switchItem(item)
+            self.m2oRetire()
+            self.space.m2o.on_relay_failure(item, previousRoom, nextRoom, simTime)
+            return None
+        if nextRoom == self.destination:
+            return self._m2oDeliver(simTime)
+        self.space.clock.scheduleEvent(f'move-{self.getIdx()}', [self.cfg.MOVEMENT_TIME], [self.cfg.MOVEMENT_TRACE], [self.cfg.MOVEMENT_DISTR])
+        return None
+
+    def _m2oDeliver(self, simTime):
+        item = self.item
+        if self.cfg.LOG_DELIVERY: self._log(simTime, 'deliver')
+        self.space.deliverItem(item)
+        self.m2oRetire()
+        return item
 
     def _load_fd_recovery_item(self, simTime):
         item = self._fd_recovery_item
@@ -702,6 +771,8 @@ class Space:
         self._coordinator_available_at = 0.0
         self._fd_patrol_cursor = 0
         self._fd_patroller_cursor = 0
+        # P1 (MANY_TO_ONE): controller set by the simulator when enabled.
+        self.m2o = None
         self.central_coordination_stats = {
             'requests': 0,
             'commands_sent': 0,
@@ -1027,7 +1098,11 @@ class Space:
         elif item in self.movingItems:
             self.movingItems.remove(item)
             bot = item.getUber()
-            bot.dropItem(simTime, itemExpired=True)
+            # bot.dropItem(simTime, itemExpired=True)
+            if getattr(self.cfg, 'MANY_TO_ONE', False):
+                bot.m2oRetire()
+            else:
+                bot.dropItem(simTime, itemExpired=True)
         else:
             print('[ERROR] Expired item does not exist'); sys.exit(-1)
 

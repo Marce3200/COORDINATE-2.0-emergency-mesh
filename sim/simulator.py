@@ -124,6 +124,8 @@ def _build_cfg(config_path: str) -> Cfg:
     d.setdefault('COMM_TRACE', '_')
     d.setdefault('RECOVERY_TRACE', '_')
     d.setdefault('TARGETS', -1)
+    # P1 (many-to-one traffic): disabled by default, original behaviour unchanged.
+    d.setdefault('MANY_TO_ONE', False)
     d.setdefault('MALICIOUS_FAKE_FAILURES', True)
     d.setdefault('FIND_ROUTE_STRATEGY', 'breadth')
     d.setdefault('INITIAL_ARCHITECTURE', 'semi-decentralized')
@@ -571,6 +573,12 @@ def _run(config_path, collect_tasks):
     if cfg.N_ROOMS != len(topo):
         print('N_ROOMS mismatch with selected TOPOLOGY_NAME'); sys.exit(-1)
     targets = _validate_targets(cfg, len(topo))
+    many_to_one = bool(getattr(cfg, 'MANY_TO_ONE', False))
+    if many_to_one:
+        if cfg.ARCHITECTURE == 'dynamic-adaptation':
+            raise ValueError('MANY_TO_ONE does not support dynamic-adaptation')
+        if int(cfg.N_MALICIOUS) > 0:
+            raise ValueError('MANY_TO_ONE requires N_MALICIOUS = 0')
     arrival_targets = targets if targets is not None else [i for i in range(len(topo)) if i != cfg.SOURCE]
     transitions = _phase_transitions(cfg, vars(cfg).pop('PHASES', None))
     phased_arrivals = _PhasedArrivals(cfg, transitions, seed) if transitions else None
@@ -650,16 +658,26 @@ def _run(config_path, collect_tasks):
 
     # robots
     bots = []
-    for i in range(cfg.N_ROBOTS):
-        bots.append(Robot(cfg, i, i < cfg.N_MALICIOUS, space, logfile))
+    # for i in range(cfg.N_ROBOTS):
+    #     bots.append(Robot(cfg, i, i < cfg.N_MALICIOUS, space, logfile))
+    # P1 (MANY_TO_ONE): no fixed fleet; one robot is created per message.
+    if not many_to_one:
+        for i in range(cfg.N_ROBOTS):
+            bots.append(Robot(cfg, i, i < cfg.N_MALICIOUS, space, logfile))
     botsRandomOrder = list(bots)
+    m2o = None
+    if many_to_one:
+        from .many_to_one import ManyToOne
+        m2o = ManyToOne(cfg, space, rooms, clock, bots, logfile)
+        space.m2o = m2o
 
     # Legacy FD is strictly local: agents only inspect tasks when their normal
     # routes bring them to a room. Newer scenarios can opt into a bounded
     # patrol explicitly, without changing the historical baseline.
     inspection_interval = max(1.0, float(getattr(cfg, 'FD_INSPECTION_INTERVAL', 15 * 60.0)))
     fd_patroller_count = 0
-    if bool(getattr(cfg, 'FD_PATROL_ENABLED', True)):
+    # P1 (MANY_TO_ONE): no idle fleet to patrol; FD relies on the acknowledgement timeout.
+    if bool(getattr(cfg, 'FD_PATROL_ENABLED', True)) and not many_to_one:
         fd_patroller_count = min(len(bots), max(0, int(getattr(cfg, 'FD_MAX_PATROLLERS', 4))))
     for slot in range(fd_patroller_count):
         clock.scheduleEvent(
@@ -673,7 +691,7 @@ def _run(config_path, collect_tasks):
     # random walk; unlike the retired patrol, no shared cursor or dispatcher
     # assigns robots or rooms.
     local_scout_count = 0
-    if bool(getattr(cfg, 'FD_LOCAL_SEARCH_ENABLED', False)):
+    if bool(getattr(cfg, 'FD_LOCAL_SEARCH_ENABLED', False)) and not many_to_one:
         local_scout_count = min(len(bots), max(0, int(getattr(cfg, 'FD_LOCAL_SEARCH_AGENT_COUNT', 0))))
     local_search_interval = max(1.0, float(getattr(cfg, 'FD_LOCAL_SEARCH_INTERVAL', 15 * 60.0)))
     for idx in range(local_scout_count):
@@ -758,7 +776,15 @@ def _run(config_path, collect_tasks):
             
             # Process simulation event
             if event == 'item':
-                if variable_arrivals:
+                if many_to_one:
+                    # P1: random origin other than the gateway; the gateway is the only target.
+                    rng = phased_arrivals.rng if variable_arrivals else None
+                    origin = m2o.pick_origin(rng)
+                    item = Item(cfg, logfile, itemIdx, space, ts, target=m2o.gateway, rng=rng, origin=origin)
+                    space.newItem(item, schedule_next=not variable_arrivals)
+                    if variable_arrivals:
+                        phased_arrivals.schedule_next(clock)
+                elif variable_arrivals:
                     rng = phased_arrivals.rng
                     trg = rooms[rng.choice(arrival_targets)]
                     item = Item(cfg, logfile, itemIdx, space, ts, target=trg, rng=rng)
@@ -769,7 +795,11 @@ def _run(config_path, collect_tasks):
                     item = Item(cfg, logfile, itemIdx, space, ts, target=trg)
                     space.newItem(item)
                 item_create_times[itemIdx] = ts  # Track creation time
-                item_min_delivery_times[itemIdx] = _minimum_delivery_time(cfg, space, item.getTarget())
+                # item_min_delivery_times[itemIdx] = _minimum_delivery_time(cfg, space, item.getTarget())
+                if many_to_one:
+                    item_min_delivery_times[itemIdx] = m2o.minimum_delivery_time(origin)
+                else:
+                    item_min_delivery_times[itemIdx] = _minimum_delivery_time(cfg, space, item.getTarget())
                 if collect_tasks:
                     tasks[itemIdx] = TaskRecord(ts, item_min_delivery_times[itemIdx])
                 if rtlola_monitor:
@@ -777,20 +807,23 @@ def _run(config_path, collect_tasks):
                 created_window.append(ts)
                 created_window = _prune_times(created_window, ts, latency_window_duration)
                 itemIdx += 1
-                random.shuffle(botsRandomOrder)
-                for bot in botsRandomOrder:
-                    if (
-                        bot.getLocation() == space.getSource()
-                        and bot.isFree()
-                        and bot.isHealthy()
-                        and not bot.isRescuing()
-                        and not bot.rescueReserved
-                        and not bot.hasOtherTasks()
-                    ):
-                        it = space.getMoreImportantItem(room=space.getSource())
-                        if it is not None:
-                            bot.loadItem(it, clock.getTime())
-                            break
+                if many_to_one:
+                    m2o.spawn(item, origin, ts)
+                else:
+                    random.shuffle(botsRandomOrder)
+                    for bot in botsRandomOrder:
+                        if (
+                            bot.getLocation() == space.getSource()
+                            and bot.isFree()
+                            and bot.isHealthy()
+                            and not bot.isRescuing()
+                            and not bot.rescueReserved
+                            and not bot.hasOtherTasks()
+                        ):
+                            it = space.getMoreImportantItem(room=space.getSource())
+                            if it is not None:
+                                bot.loadItem(it, clock.getTime())
+                                break
             elif event.startswith('move-'):
                 idx = int(event.split('-')[1])
                 bot = bots[idx]
@@ -821,6 +854,8 @@ def _run(config_path, collect_tasks):
                             ts, -1, item_id, -1, -1, delivered_item.getTarget().getIdx(), 'deliver',
                             minimum_delivery_time=min_delivery_time,
                         )
+            elif m2o is not None and m2o.handles(event):
+                m2o.process(event, ts)
             elif event.startswith('recovery-'):
                 idx = int(event.split('-')[1]); bots[idx].recovery(ts)
                 recovered_count += 1
@@ -1353,6 +1388,10 @@ def _run(config_path, collect_tasks):
     metrics['trace_rows'] = trace_rows
     if bandit_policy_version is not None:
         metrics['bandit_policy_version'] = bandit_policy_version
+    if m2o is not None:
+        # P1 (MANY_TO_ONE): relay failures and how each message was re-forwarded.
+        for key, value in m2o.stats.items():
+            metrics[f'm2o_{key}'] = value
     result = RunResult(logfile, wall_time, event_count, metrics, tasks)
     write_summary(result)
     print(os.path.basename(logfile), '--> Simulation time (wall):', wall_time, f'({event_count} events)')
